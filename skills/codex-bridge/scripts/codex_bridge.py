@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-BRIDGE_VERSION = "0.2.0"
+BRIDGE_VERSION = "0.2.1"
 BRIDGE_HOME = Path.home() / ".gemini" / "antigravity" / "codex-bridge"
 STATE_FILE = BRIDGE_HOME / "state.json"
 USER_CONFIG_FILE = BRIDGE_HOME / "config.json"
@@ -707,6 +707,7 @@ def run_app_server_action(
     source_thread_id: str | None,
     review_target: dict[str, Any] | None,
     label: str | None,
+    title: str | None,
     notes: list[str],
     timeout: int | None,
     last_msg_path: Path,
@@ -723,6 +724,7 @@ def run_app_server_action(
 
     thread_id = source_thread_id
     thread_source = "vscode"
+    thread_name = title or label
     turn_result: dict[str, Any] = {}
     returncode = 0
     exc_errors: list[str] = []
@@ -806,6 +808,18 @@ def run_app_server_action(
 
             assert thread_id is not None
 
+            # Set clean sidebar title in ChatGPT Desktop via official thread/name/set
+            if not ephemeral and thread_name and (action in ("start", "fork", "review") or title):
+                try:
+                    client.request(
+                        "thread/name/set",
+                        {"threadId": thread_id, "name": thread_name},
+                        timeout=15.0,
+                    )
+                    progress(f"named thread: {thread_name}")
+                except Exception as name_exc:
+                    notes.append(f"thread/name/set skipped: {name_exc}")
+
             if action == "review":
                 assert review_target is not None
                 rev_res = client.request(
@@ -874,6 +888,7 @@ def run_app_server_action(
         "sandbox": sandbox,
         "thread_source": thread_source,
         "label": label,
+        "title": thread_name,
         "codex_bin": codex_bin,
         "codex_version": codex_ver,
         "notes": notes,
@@ -1091,6 +1106,7 @@ def record_thread_state(
         "thread_id": tid,
         "cwd": result["cwd"],
         "label": result.get("label") or existing.get("label"),
+        "title": result.get("title") or existing.get("title"),
         "model": result.get("model") or existing.get("model"),
         "effort": result.get("effort") or existing.get("effort"),
         "sandbox": result.get("sandbox") or existing.get("sandbox"),
@@ -1128,6 +1144,8 @@ def print_result(result: dict[str, Any], as_json: bool) -> None:
     print(f"duration      : {result.get('duration_sec')}s  (cli: {result.get('codex_version')})")
     if result.get("label"):
         print(f"label         : {result['label']}")
+    if result.get("title"):
+        print(f"title         : {result['title']}")
     if result.get("usage"):
         u = result["usage"]
         print(
@@ -1223,6 +1241,10 @@ def cmd_start(args: argparse.Namespace) -> int:
     last_msg_path = RUNS_DIR / f"{ts}_start.last.md"
     jsonl_log_path = RUNS_DIR / f"{ts}_start.jsonl"
 
+    extra_configs = list(args.config or [])
+    if args.search:
+        extra_configs.append('web_search="live"')
+
     if backend == "app-server":
         if args.dry_run:
             print(
@@ -1234,6 +1256,8 @@ def cmd_start(args: argparse.Namespace) -> int:
                         "model": model,
                         "effort": effort,
                         "sandbox": args.sandbox,
+                        "title": args.title or args.label,
+                        "search": args.search,
                         "ephemeral": args.ephemeral,
                         "images": args.image,
                         "add_dir": args.add_dir,
@@ -1254,13 +1278,14 @@ def cmd_start(args: argparse.Namespace) -> int:
             sandbox=args.sandbox,
             no_approve_for_me=args.no_approve_for_me,
             ephemeral=args.ephemeral,
-            extra_configs=args.config or [],
+            extra_configs=extra_configs,
             add_dirs=args.add_dir,
             images=args.image,
             prompt_text=prompt_text,
             source_thread_id=None,
             review_target=None,
             label=args.label,
+            title=args.title,
             notes=notes,
             timeout=args.timeout,
             last_msg_path=last_msg_path,
@@ -1304,7 +1329,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         cmd += ["--add-dir", str(Path(d).expanduser().resolve())]
     for img in args.image or []:
         cmd += ["-i", str(Path(img).expanduser().resolve())]
-    for cfg in args.config or []:
+    for cfg in extra_configs:
         cmd += ["-c", cfg]
     cmd.append("-")
 
@@ -1395,6 +1420,10 @@ def cmd_resume(args: argparse.Namespace) -> int:
     jsonl_log_path = RUNS_DIR / f"{ts}_resume_{tag}.jsonl"
     tracked_meta = state.get("threads", {}).get(thread_id or "", {})
 
+    extra_configs = list(args.config or [])
+    if args.search:
+        extra_configs.append('web_search="live"')
+
     if backend == "app-server":
         assert thread_id is not None
         if args.dry_run:
@@ -1408,6 +1437,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
                         "model": model,
                         "effort": effort,
                         "sandbox": args.sandbox,
+                        "title": args.title,
+                        "search": args.search,
                     },
                     indent=2,
                     ensure_ascii=False,
@@ -1425,13 +1456,14 @@ def cmd_resume(args: argparse.Namespace) -> int:
             sandbox=args.sandbox,
             no_approve_for_me=args.no_approve_for_me,
             ephemeral=args.ephemeral,
-            extra_configs=args.config or [],
+            extra_configs=extra_configs,
             add_dirs=None,
             images=args.image,
             prompt_text=prompt_text,
             source_thread_id=thread_id,
             review_target=None,
             label=args.label or tracked_meta.get("label"),
+            title=args.title,
             notes=notes,
             timeout=args.timeout,
             last_msg_path=last_msg_path,
@@ -1478,7 +1510,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         cmd += ["--skip-git-repo-check"]
     for img in args.image or []:
         cmd += ["-i", str(Path(img).expanduser().resolve())]
-    for cfg in args.config or []:
+    for cfg in extra_configs:
         cmd += ["-c", cfg]
     if thread_id and not args.last:
         cmd.append(thread_id)
@@ -1543,6 +1575,10 @@ def cmd_fork(args: argparse.Namespace) -> int:
     last_msg_path = RUNS_DIR / f"{ts}_fork_{source_tid[:8]}.last.md"
     jsonl_log_path = RUNS_DIR / f"{ts}_fork_{source_tid[:8]}.jsonl"
 
+    extra_configs = list(args.config or [])
+    if args.search:
+        extra_configs.append('web_search="live"')
+
     if backend == "app-server":
         if args.dry_run:
             print(
@@ -1555,6 +1591,7 @@ def cmd_fork(args: argparse.Namespace) -> int:
                         "model": model,
                         "effort": effort,
                         "sandbox": args.sandbox,
+                        "title": args.title or args.label,
                     },
                     indent=2,
                     ensure_ascii=False,
@@ -1572,13 +1609,14 @@ def cmd_fork(args: argparse.Namespace) -> int:
             sandbox=args.sandbox,
             no_approve_for_me=args.no_approve_for_me,
             ephemeral=args.ephemeral,
-            extra_configs=args.config or [],
+            extra_configs=extra_configs,
             add_dirs=None,
             images=None,
             prompt_text=prompt_text,
             source_thread_id=source_tid,
             review_target=None,
             label=args.label,
+            title=args.title,
             notes=notes,
             timeout=args.timeout,
             last_msg_path=last_msg_path,
@@ -1612,7 +1650,7 @@ def cmd_fork(args: argparse.Namespace) -> int:
         cmd += ["--ephemeral"]
     if not is_git_repo(cwd) or args.skip_git_repo_check:
         cmd += ["--skip-git-repo-check"]
-    for cfg in args.config or []:
+    for cfg in extra_configs:
         cmd += ["-c", cfg]
     cmd += [source_tid, "-"]
 
@@ -1663,6 +1701,10 @@ def cmd_review(args: argparse.Namespace) -> int:
     last_msg_path = RUNS_DIR / f"{ts}_review.last.md"
     jsonl_log_path = RUNS_DIR / f"{ts}_review.jsonl"
 
+    extra_configs = list(args.config or [])
+    if args.search:
+        extra_configs.append('web_search="live"')
+
     if args.backend == "app-server":
         if args.base:
             target: dict[str, Any] = {"type": "baseBranch", "branch": args.base}
@@ -1685,6 +1727,7 @@ def cmd_review(args: argparse.Namespace) -> int:
                         "model": model,
                         "effort": effort,
                         "target": target,
+                        "title": args.title or args.label or "Code Review",
                     },
                     indent=2,
                     ensure_ascii=False,
@@ -1702,13 +1745,14 @@ def cmd_review(args: argparse.Namespace) -> int:
             sandbox="read-only",
             no_approve_for_me=False,
             ephemeral=args.ephemeral,
-            extra_configs=args.config or [],
+            extra_configs=extra_configs,
             add_dirs=None,
             images=None,
             prompt_text=None,
             source_thread_id=None,
             review_target=target,
             label=args.label or "review",
+            title=args.title or args.label or f"Code Review ({cwd.name})",
             notes=notes,
             timeout=args.timeout,
             last_msg_path=last_msg_path,
@@ -1745,7 +1789,7 @@ def cmd_review(args: argparse.Namespace) -> int:
         cmd += ["--ephemeral"]
     if not is_git_repo(cwd) or args.skip_git_repo_check:
         cmd += ["--skip-git-repo-check"]
-    for cfg in args.config or []:
+    for cfg in extra_configs:
         cmd += ["-c", cfg]
     if prompt_text:
         cmd.append("-")
@@ -1777,6 +1821,26 @@ def cmd_review(args: argparse.Namespace) -> int:
     return rc
 
 
+def cmd_rename(args: argparse.Namespace) -> int:
+    codex_bin, _ = find_codex_bin()
+    state = load_state()
+    cwd = Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd().resolve()
+    thread_id = resolve_thread_id(state, args.thread, cwd)
+    ensure_dirs()
+    ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_path = RUNS_DIR / f"{ts}_rename_{thread_id[:8]}.jsonl"
+    stderr_path = log_path.with_suffix(".stderr.log")
+    with AppServerClient(codex_bin, cwd, [], log_path, stderr_path) as client:
+        client.initialize()
+        client.request("thread/name/set", {"threadId": thread_id, "name": args.title}, timeout=15.0)
+    if thread_id in state.get("threads", {}):
+        state["threads"][thread_id]["title"] = args.title
+        state["threads"][thread_id]["updated_at"] = now_iso()
+        save_state(state)
+    print(f"Renamed thread {thread_id} -> {args.title}")
+    return 0
+
+
 def cmd_threads(args: argparse.Namespace) -> int:
     if args.from_desktop:
         if not CODEX_STATE_DB.exists():
@@ -1793,7 +1857,8 @@ def cmd_threads(args: argparse.Namespace) -> int:
                 params.append(str(Path(args.cwd).expanduser().resolve()))
             params.append(args.limit)
             sql = (
-                "SELECT id, source, originator, title, cwd, datetime(updated_at, 'unixepoch', 'localtime') AS updated "
+                "SELECT id, source, originator, COALESCE(NULLIF(name, ''), title) AS display_title, cwd, "
+                "datetime(updated_at, 'unixepoch', 'localtime') AS updated "
                 f"FROM threads WHERE {' AND '.join(where)} ORDER BY updated_at DESC LIMIT ?"
             )
             rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
@@ -1809,7 +1874,7 @@ def cmd_threads(args: argparse.Namespace) -> int:
             return 0
         print(f"=== Recent Codex Threads from ~/.codex/state_5.sqlite ({len(rows)}) ===")
         for r in rows:
-            title = (r.get("title") or "(untitled)").replace("\n", " ")[:70]
+            title = (r.get("display_title") or "(untitled)").replace("\n", " ")[:70]
             orig = f"/{r['originator']}" if r.get("originator") else ""
             print(f"- {r['id']} | {r['updated']} | [{r['source']}{orig}] {title}")
             print(f"    cwd: {r['cwd']}")
@@ -1891,7 +1956,9 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--effort", choices=VALID_EFFORTS, default=None, help="Reasoning effort (default: max on start/review; inherited on resume/fork)")
         sp.add_argument("--prompt", default=None, help="Prompt text, or '-' to read from stdin")
         sp.add_argument("--prompt-file", default=None, help="Read prompt from UTF-8 text file")
-        sp.add_argument("--label", default=None, help="Short human label for tracking this thread")
+        sp.add_argument("--label", default=None, help="Short slug label for bridge tracking")
+        sp.add_argument("--title", default=None, help="Human-readable sidebar title for ChatGPT Desktop (via thread/name/set)")
+        sp.add_argument("--search", action="store_true", help="Enable live web search (-c web_search=\"live\")")
         sp.add_argument("--ephemeral", action="store_true", help="Do not persist session files to disk")
         sp.add_argument("--skip-git-repo-check", action="store_true", help="Force --skip-git-repo-check (exec backend)")
         sp.add_argument("-c", "--config", action="append", default=[], help="Extra codex -c key=value overrides")
@@ -1937,8 +2004,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rev.add_argument("--uncommitted", action="store_true", help="Review uncommitted changes")
     sp_rev.add_argument("--base", default=None, help="Review changes against base branch")
     sp_rev.add_argument("--commit", default=None, help="Review a specific commit SHA")
-    sp_rev.add_argument("--title", default=None, help="Optional title for the review")
     sp_rev.set_defaults(func=cmd_review)
+
+    # rename
+    sp_ren = sub.add_parser("rename", help="Set/update the ChatGPT Desktop sidebar title of a Codex thread")
+    sp_ren.add_argument("--thread", "-t", default=None, help="Thread UUID, prefix, or bridge label (default: latest for cwd)")
+    sp_ren.add_argument("--cwd", default=None, help="Workspace directory if resolving latest thread")
+    sp_ren.add_argument("--title", required=True, help="New human-readable title shown in ChatGPT Desktop")
+    sp_ren.set_defaults(func=cmd_rename)
 
     # threads
     sp_th = sub.add_parser("threads", help="List tracked or ChatGPT Desktop Codex threads")

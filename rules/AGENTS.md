@@ -35,5 +35,5 @@ You (Gemini) are the user's primary partner and orchestrator; local Codex CLI (G
   - `standard` (`gpt-6.2-sol`, 500K ctx): default for feature work, multi-file edits, large-repo reading
   - `hard` (`gpt-6.2-astra`): complex debugging, architecture refactors, rigorous math/algorithms, code review (escalate to `--effort ultra` only if stuck on an exceptionally hard problem)
   - `visual` (`gpt-6.1-terra`, 500K ctx): UI/layout inspection with attached screenshots (`-i`)
-- **Thread continuity**: Always `resume` the same Codex thread for iterative tweaks on the same task; `start` a fresh thread only for unrelated work; `fork` to test a risky alternative without losing the main thread.
+- **Thread continuity & naming**: Always `resume` the same Codex thread for iterative tweaks on the same task; `start` a fresh thread only for unrelated work; `fork` to test a risky alternative without losing the main thread. Always pass a crisp `--title` (in the user's language) on `start`/`fork`/`review` so threads show up cleanly named in ChatGPT Desktop.
 - Whenever you invoke Codex CLI, read and follow the `codex-bridge` skill and use its `codex_bridge.py` script.

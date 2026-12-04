@@ -67,15 +67,15 @@ python3 ~/.gemini/config/plugins/codex-rider/skills/codex-bridge/scripts/codex_b
 ```bash
 BRIDGE="$HOME/.gemini/config/plugins/codex-rider/skills/codex-bridge/scripts/codex_bridge.py"
 
-# 1. 新建任务线程（默认 standard / max / workspace-write / 桌面端可见）
-python3 "$BRIDGE" start --cwd /path/to/repo --label "fix-spacing" <<'EOF'
+# 1. 新建任务线程（默认 standard / max / workspace-write / 桌面端可见并自动命名）
+python3 "$BRIDGE" start --cwd /path/to/repo --title "调整阅读页行宽与段距" --label "fix-spacing" <<'EOF'
 Goal: ...
 Constraints: ...
 Verification: ...
 EOF
 
-# 2. 只读深挖代码库（绝不改文件）
-python3 "$BRIDGE" start --cwd /path/to/repo --sandbox read-only --prompt "定位 xxx 的根因，给出文件路径与行号"
+# 2. 只读联网调研或深挖代码库（绝不改文件）
+python3 "$BRIDGE" start --cwd /path/to/repo --sandbox read-only --search --title "对标 Qwen4-35B-A3B 跑分" --prompt "..."
 
 # 3. 同一线程继续微调
 python3 "$BRIDGE" resume --cwd /path/to/repo --prompt "行宽可以，段距稍微收紧一点"
@@ -83,7 +83,10 @@ python3 "$BRIDGE" resume --cwd /path/to/repo --prompt "行宽可以，段距稍�
 # 4. 独立只读 Code Review（默认 hard / max）
 python3 "$BRIDGE" review --cwd /path/to/repo --uncommitted
 
-# 5. 查看桥接线程或 ChatGPT 桌面端现有线程
+# 5. 重命名已有线程在 ChatGPT 桌面端的侧边栏标题
+python3 "$BRIDGE" rename --thread <thread_id_or_prefix> --title "新的简洁标题"
+
+# 6. 查看桥接线程或 ChatGPT 桌面端现有线程
 python3 "$BRIDGE" threads
 python3 "$BRIDGE" threads --from-desktop --limit 10
 ```
