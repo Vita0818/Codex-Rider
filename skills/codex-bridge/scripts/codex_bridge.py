@@ -3,12 +3,13 @@
 codex_bridge.py - Clean CLI bridge for Gemini (Antigravity) to orchestrate GPT (Codex CLI).
 
 Features:
-- Auto-selects the newest installed Codex CLI binary (>= 0.170 preferred).
+- Default backend uses the official `codex app-server --listen stdio://` JSON-RPC 2.0 protocol,
+  creating native interactive (`source = vscode`) threads that appear in ChatGPT Desktop!
+- Optional `--backend exec` fallback (also used automatically for `--worktree`).
+- Auto-selects the newest installed Codex CLI binary.
 - Difficulty-to-model routing presets (easy/standard/hard/visual), default reasoning effort = max.
-- Passes prompts cleanly over stdin (zero shell-quoting bugs).
+- Streams concise live progress lines to stderr while archiving full JSONL traces on disk.
 - Tracks thread_id per workspace under ~/.gemini/antigravity/codex-bridge/ (never pollutes git repos).
-- Defaults to --thread-source vscode so dispatched threads are visible in ChatGPT Desktop.
-- Summarizes JSONL events into compact, token-efficient reports while archiving full traces on disk.
 - Supports bidirectional handoff with ChatGPT Desktop via `threads --from-desktop`.
 """
 
@@ -19,14 +20,17 @@ import datetime as dt
 import json
 import os
 import re
+import select
 import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
+BRIDGE_VERSION = "0.2.0"
 BRIDGE_HOME = Path.home() / ".gemini" / "antigravity" / "codex-bridge"
 STATE_FILE = BRIDGE_HOME / "state.json"
 USER_CONFIG_FILE = BRIDGE_HOME / "config.json"
@@ -44,6 +48,13 @@ DEFAULT_TIER_MODELS: dict[str, str | None] = {
     "terra": "gpt-6.1-terra",
     "config": None,
 }
+
+# Models that cap reasoning effort at 'max' (do not accept 'ultra')
+MODELS_MAX_EFFORT_CAP = {"gpt-6-luna", "gpt-5.6-luna"}
+
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "config")
+VALID_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
+VALID_BACKENDS = ("app-server", "exec")
 
 
 def load_user_config() -> tuple[dict[str, str | None], str]:
@@ -66,12 +77,6 @@ def load_user_config() -> tuple[dict[str, str | None], str]:
 
 TIER_MODELS = dict(DEFAULT_TIER_MODELS)
 
-# Models that cap reasoning effort at 'max' (do not accept 'ultra')
-MODELS_MAX_EFFORT_CAP = {"gpt-6-luna", "gpt-5.6-luna"}
-
-VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "config")
-VALID_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
-
 
 def now_iso() -> str:
     return dt.datetime.now().astimezone().isoformat(timespec="seconds")
@@ -80,6 +85,11 @@ def now_iso() -> str:
 def ensure_dirs() -> None:
     BRIDGE_HOME.mkdir(parents=True, exist_ok=True)
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def progress(msg: str) -> None:
+    ts = dt.datetime.now().strftime("%H:%M:%S")
+    print(f"[codex-rider {ts}] {msg}", file=sys.stderr, flush=True)
 
 
 def parse_semver(version_text: str) -> tuple[int, int, int, int]:
@@ -134,7 +144,6 @@ def find_codex_bin() -> tuple[str, str]:
         probed = probe_codex_version(p)
         if probed:
             ver_str, semver = probed
-            # Higher semver wins; tie-breaker favors earlier candidate in list
             found.append((semver, -idx, p, ver_str))
 
     if not found:
@@ -259,16 +268,13 @@ def resolve_thread_id(state: dict[str, Any], thread_ref: str | None, cwd: Path) 
             "Pass --thread <thread_id_or_label> or run `threads --from-desktop`."
         )
 
-    # Exact thread_id match or UUID-like string
     if thread_ref in threads or re.fullmatch(r"[0-9a-fA-F-]{32,36}", thread_ref):
         return thread_ref
 
-    # Short prefix match on tracked thread_id
     prefix_matches = [tid for tid in threads if tid.startswith(thread_ref)]
     if len(prefix_matches) == 1:
         return prefix_matches[0]
 
-    # Exact label match (prefer most recently updated)
     label_matches = [
         (meta.get("updated_at", ""), tid)
         for tid, meta in threads.items()
@@ -278,11 +284,619 @@ def resolve_thread_id(state: dict[str, Any], thread_ref: str | None, cwd: Path) 
         label_matches.sort(reverse=True)
         return label_matches[0][1]
 
-    # Otherwise pass through (Codex itself also accepts thread names)
+    # Also try short-prefix lookup in ~/.codex/state_5.sqlite for desktop threads
+    if CODEX_STATE_DB.exists() and re.fullmatch(r"[0-9a-fA-F-]{6,35}", thread_ref):
+        try:
+            conn = sqlite3.connect(f"file:{CODEX_STATE_DB}?mode=ro", uri=True)
+            rows = conn.execute(
+                "SELECT id FROM threads WHERE id LIKE ? ORDER BY updated_at DESC LIMIT 2",
+                (thread_ref + "%",),
+            ).fetchall()
+            conn.close()
+            if len(rows) == 1:
+                return rows[0][0]
+        except Exception:
+            pass
+
     return thread_ref
 
 
-def parse_jsonl_events(raw_lines: list[str]) -> dict[str, Any]:
+def make_env() -> dict[str, str]:
+    env = os.environ.copy()
+    if env.get("TERM") in (None, "", "dumb"):
+        env["TERM"] = "xterm-256color"
+    return env
+
+
+def build_sandbox_policy(sandbox: str, cwd: Path, add_dirs: list[str] | None = None) -> dict[str, Any]:
+    if sandbox == "read-only":
+        return {"type": "readOnly", "networkAccess": False}
+    if sandbox == "danger-full-access":
+        return {"type": "dangerFullAccess"}
+    roots = [str(cwd.resolve())]
+    for d in add_dirs or []:
+        p = str(Path(d).expanduser().resolve())
+        if p not in roots:
+            roots.append(p)
+    return {"type": "workspaceWrite", "writableRoots": roots, "networkAccess": False}
+
+
+def resolve_approval_settings(sandbox: str | None, no_approve_for_me: bool) -> tuple[str | None, str | None]:
+    if sandbox is None:
+        return None, None
+    if sandbox == "read-only":
+        return "never", None
+    if no_approve_for_me:
+        return "on-request", "user"
+    return "on-request", "auto_review"
+
+
+def build_user_inputs(prompt_text: str, images: list[str] | None = None) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
+    for img in images or []:
+        items.append({"type": "localImage", "path": str(Path(img).expanduser().resolve())})
+    return items
+
+
+# ---------------------------------------------------------------------------
+# Official `codex app-server --listen stdio://` JSON-RPC 2.0 Backend
+# ---------------------------------------------------------------------------
+
+class AppServerClient:
+    """Minimal, resilient JSON-RPC 2.0 client over stdio for `codex app-server`."""
+
+    def __init__(
+        self,
+        codex_bin: str,
+        cwd: Path,
+        extra_configs: list[str],
+        jsonl_log_path: Path,
+        stderr_log_path: Path,
+    ) -> None:
+        self.codex_bin = codex_bin
+        self.cwd = cwd
+        self.extra_configs = extra_configs
+        self.jsonl_log_path = jsonl_log_path
+        self.stderr_log_path = stderr_log_path
+        self.proc: subprocess.Popen[str] | None = None
+        self._next_id = 1
+        self._stderr_lines: list[str] = []
+        self._stderr_thread: threading.Thread | None = None
+        self._log_fp: Any = None
+        self.buffered_notifications: list[dict[str, Any]] = []
+
+    def __enter__(self) -> "AppServerClient":
+        ensure_dirs()
+        self._log_fp = self.jsonl_log_path.open("w", encoding="utf-8")
+        cmd = [
+            self.codex_bin,
+            "-c",
+            "suppress_unstable_features_warning=true",
+        ]
+        for cfg in self.extra_configs:
+            cmd += ["-c", cfg]
+        cmd += ["app-server", "--listen", "stdio://"]
+
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.cwd),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=make_env(),
+        )
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stderr_thread.start()
+        return self
+
+    def _drain_stderr(self) -> None:
+        assert self.proc is not None and self.proc.stderr is not None
+        for line in self.proc.stderr:
+            self._stderr_lines.append(line.rstrip("\n"))
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self.proc is not None:
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.close()
+            except Exception:
+                pass
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=4)
+                except Exception:
+                    self.proc.kill()
+                    self.proc.wait(timeout=2)
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=2)
+        if self._stderr_lines:
+            self.stderr_log_path.write_text("\n".join(self._stderr_lines) + "\n", encoding="utf-8")
+        if self._log_fp is not None:
+            try:
+                self._log_fp.close()
+            except Exception:
+                pass
+
+    @property
+    def stderr_lines(self) -> list[str]:
+        return list(self._stderr_lines)
+
+    def _send(self, payload: dict[str, Any]) -> None:
+        assert self.proc is not None and self.proc.stdin is not None
+        self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        self.proc.stdin.flush()
+
+    def _read_message(self, deadline: float | None = None) -> dict[str, Any]:
+        assert self.proc is not None and self.proc.stdout is not None
+        fd = self.proc.stdout.fileno()
+        while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for codex app-server response")
+                rlist, _, _ = select.select([fd], [], [], min(remaining, 1.0))
+                if not rlist:
+                    if self.proc.poll() is not None:
+                        raise RuntimeError(
+                            f"codex app-server exited unexpectedly (code={self.proc.returncode})"
+                        )
+                    continue
+            line = self.proc.stdout.readline()
+            if not line:
+                rc = self.proc.poll()
+                tail = "\n".join(self._stderr_lines[-8:])
+                raise RuntimeError(f"codex app-server EOF (exit={rc}): {tail}")
+            if self._log_fp is not None:
+                self._log_fp.write(line)
+                self._log_fp.flush()
+            s = line.strip()
+            if not s or not s.startswith("{"):
+                continue
+            try:
+                return json.loads(s)
+            except Exception:
+                continue
+
+    def _handle_server_request(self, msg: dict[str, Any]) -> None:
+        """Never deadlock if app-server sends an interactive request in headless mode."""
+        req_id = msg.get("id")
+        method = msg.get("method", "")
+        progress(f"declining unexpected interactive request: {method}")
+        self._send(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32000,
+                    "message": f"codex-rider non-interactive bridge cannot answer server request '{method}'",
+                },
+            }
+        )
+
+    def request(self, method: str, params: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
+        req_id = self._next_id
+        self._next_id += 1
+        self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        deadline = time.monotonic() + timeout
+        while True:
+            msg = self._read_message(deadline=deadline)
+            if "method" in msg and "id" in msg:
+                self._handle_server_request(msg)
+                continue
+            if "id" in msg and msg["id"] == req_id:
+                if "error" in msg and msg["error"] is not None:
+                    err = msg["error"]
+                    raise RuntimeError(
+                        f"JSON-RPC {method} error ({err.get('code')}): {err.get('message')}"
+                    )
+                return msg.get("result") or {}
+            # Notification received while waiting for RPC result; buffer so turn loop sees it!
+            self.buffered_notifications.append(msg)
+
+    def notify(self, method: str, params: dict[str, Any]) -> None:
+        self._send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def initialize(self) -> dict[str, Any]:
+        res = self.request(
+            "initialize",
+            {
+                "clientInfo": {
+                    "name": "codex-rider",
+                    "title": "Codex-Rider (Antigravity Bridge)",
+                    "version": BRIDGE_VERSION,
+                }
+            },
+            timeout=30.0,
+        )
+        self.notify("initialized", {})
+        return res
+
+    def wait_for_turn(
+        self,
+        thread_id: str,
+        turn_id: str | None,
+        timeout: int | None,
+    ) -> dict[str, Any]:
+        deadline = (time.monotonic() + timeout) if timeout else None
+        agent_messages: list[str] = []
+        review_texts: list[str] = []
+        commands: list[dict[str, Any]] = []
+        file_changes: list[str] = []
+        fatal_errors: list[str] = []
+        warnings: list[str] = []
+        usage: dict[str, Any] | None = None
+        turn_status: str = "inProgress"
+        active_turn_id = turn_id
+
+        def process_notification(msg: dict[str, Any]) -> bool:
+            nonlocal usage, turn_status, active_turn_id
+            method = msg.get("method", "")
+            params = msg.get("params") or {}
+
+            if method == "turn/started":
+                t = params.get("turn") or {}
+                if not active_turn_id and t.get("id"):
+                    active_turn_id = t["id"]
+                return False
+
+            if method == "thread/tokenUsage/updated":
+                tu = params.get("tokenUsage") or {}
+                total = tu.get("total")
+                if isinstance(total, dict):
+                    usage = {
+                        "input_tokens": total.get("inputTokens"),
+                        "cached_input_tokens": total.get("cachedInputTokens"),
+                        "output_tokens": total.get("outputTokens"),
+                        "reasoning_output_tokens": total.get("reasoningOutputTokens"),
+                    }
+                return False
+
+            if method == "item/completed":
+                item = params.get("item") or {}
+                itype = item.get("type", "")
+                if itype == "agentMessage":
+                    text = item.get("text")
+                    if text:
+                        agent_messages.append(text)
+                elif itype == "exitedReviewMode":
+                    rev = item.get("review")
+                    if rev:
+                        review_texts.append(rev)
+                elif itype == "commandExecution":
+                    cmd_str = item.get("command", "")
+                    ec = item.get("exitCode")
+                    commands.append(
+                        {
+                            "command": cmd_str,
+                            "exit_code": ec,
+                            "status": item.get("status", ""),
+                        }
+                    )
+                    short_cmd = cmd_str.replace("\n", " ")[:90]
+                    progress(f"cmd [exit={ec}]: {short_cmd}")
+                elif itype == "fileChange":
+                    changes = item.get("changes")
+                    if isinstance(changes, list):
+                        for ch in changes:
+                            if isinstance(ch, dict):
+                                p = ch.get("path") or ch.get("file") or ""
+                                k = ch.get("kind") or ch.get("type") or ""
+                                if isinstance(k, dict):
+                                    k = k.get("type") or str(k)
+                                if p:
+                                    entry = f"{k}: {p}" if k else p
+                                    file_changes.append(entry)
+                                    progress(f"file_change: {entry}")
+                            elif isinstance(ch, str):
+                                file_changes.append(ch)
+                elif itype == "reasoning":
+                    summary = item.get("summary")
+                    if isinstance(summary, list) and summary:
+                        first = summary[-1]
+                        if isinstance(first, str) and first.strip():
+                            progress(f"thinking: {first.strip()[:90]}")
+                return False
+
+            if method == "error":
+                err = params.get("error") or {}
+                emsg = err.get("message") if isinstance(err, dict) else str(err)
+                will_retry = bool(params.get("willRetry", False))
+                if emsg:
+                    if will_retry:
+                        warnings.append(emsg)
+                    else:
+                        fatal_errors.append(emsg)
+                        progress(f"error: {emsg[:120]}")
+                return False
+
+            if method in ("warning", "configWarning"):
+                wmsg = params.get("message") or str(params)
+                if wmsg:
+                    warnings.append(wmsg)
+                return False
+
+            if method == "turn/completed":
+                t = params.get("turn") or {}
+                if active_turn_id and t.get("id") and t.get("id") != active_turn_id:
+                    return False
+                turn_status = t.get("status", "completed")
+                terr = t.get("error")
+                if isinstance(terr, dict) and terr.get("message"):
+                    fatal_errors.append(terr["message"])
+                # Also extract final messages from turn.items if present
+                for it in t.get("items") or []:
+                    if not isinstance(it, dict):
+                        continue
+                    if it.get("type") == "agentMessage" and it.get("text"):
+                        if not agent_messages or agent_messages[-1] != it["text"]:
+                            agent_messages.append(it["text"])
+                    elif it.get("type") == "exitedReviewMode" and it.get("review"):
+                        if not review_texts or review_texts[-1] != it["review"]:
+                            review_texts.append(it["review"])
+                return True
+
+            return False
+
+        # Drain any notifications buffered during RPC setup
+        pending = list(self.buffered_notifications)
+        self.buffered_notifications.clear()
+        for msg in pending:
+            if process_notification(msg):
+                return self._pack_turn(
+                    thread_id, turn_status, agent_messages, review_texts, commands, file_changes, fatal_errors, warnings, usage
+                )
+
+        while True:
+            msg = self._read_message(deadline=deadline)
+            if "method" in msg and "id" in msg:
+                self._handle_server_request(msg)
+                continue
+            if process_notification(msg):
+                break
+
+        return self._pack_turn(
+            thread_id, turn_status, agent_messages, review_texts, commands, file_changes, fatal_errors, warnings, usage
+        )
+
+    @staticmethod
+    def _pack_turn(
+        thread_id: str,
+        turn_status: str,
+        agent_messages: list[str],
+        review_texts: list[str],
+        commands: list[dict[str, Any]],
+        file_changes: list[str],
+        fatal_errors: list[str],
+        warnings: list[str],
+        usage: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        final_text = ""
+        if review_texts:
+            final_text = review_texts[-1].strip()
+        elif agent_messages:
+            final_text = agent_messages[-1].strip()
+        return {
+            "thread_id": thread_id,
+            "turn_status": turn_status,
+            "last_message": final_text,
+            "commands": commands,
+            "file_changes": sorted(set(file_changes)),
+            "fatal_errors": fatal_errors,
+            "warnings": warnings,
+            "usage": usage,
+        }
+
+
+def run_app_server_action(
+    action: str,
+    codex_bin: str,
+    codex_ver: str,
+    cwd: Path,
+    model: str | None,
+    effort: str | None,
+    sandbox: str | None,
+    no_approve_for_me: bool,
+    ephemeral: bool,
+    extra_configs: list[str],
+    add_dirs: list[str] | None,
+    images: list[str] | None,
+    prompt_text: str | None,
+    source_thread_id: str | None,
+    review_target: dict[str, Any] | None,
+    label: str | None,
+    notes: list[str],
+    timeout: int | None,
+    last_msg_path: Path,
+    jsonl_log_path: Path,
+) -> tuple[int, dict[str, Any]]:
+    t0 = time.monotonic()
+    stderr_log_path = jsonl_log_path.with_suffix(".stderr.log")
+    approval_policy, approvals_reviewer = resolve_approval_settings(sandbox, no_approve_for_me)
+
+    # For `review`, pass reasoning effort via config override so review inherits it
+    startup_configs = list(extra_configs)
+    if action == "review" and effort:
+        startup_configs.append(f'model_reasoning_effort="{effort}"')
+
+    thread_id = source_thread_id
+    thread_source = "vscode"
+    turn_result: dict[str, Any] = {}
+    returncode = 0
+    exc_errors: list[str] = []
+    stderr_tail: list[str] = []
+
+    try:
+        with AppServerClient(codex_bin, cwd, startup_configs, jsonl_log_path, stderr_log_path) as client:
+            client.initialize()
+
+            if action == "start":
+                th_params: dict[str, Any] = {
+                    "cwd": str(cwd),
+                    "ephemeral": ephemeral,
+                }
+                if model:
+                    th_params["model"] = model
+                if sandbox:
+                    th_params["sandbox"] = sandbox
+                if approval_policy:
+                    th_params["approvalPolicy"] = approval_policy
+                if approvals_reviewer:
+                    th_params["approvalsReviewer"] = approvals_reviewer
+                res = client.request("thread/start", th_params, timeout=30.0)
+                th = res.get("thread") or {}
+                thread_id = th.get("id")
+                thread_source = str(th.get("source") or "vscode")
+                progress(f"started thread {thread_id} (source={thread_source}, model={model or 'config'}, effort={effort or 'config'})")
+
+            elif action == "resume":
+                assert source_thread_id is not None
+                th_params = {"threadId": source_thread_id, "cwd": str(cwd)}
+                if model:
+                    th_params["model"] = model
+                if sandbox:
+                    th_params["sandbox"] = sandbox
+                if approval_policy:
+                    th_params["approvalPolicy"] = approval_policy
+                if approvals_reviewer:
+                    th_params["approvalsReviewer"] = approvals_reviewer
+                res = client.request("thread/resume", th_params, timeout=30.0)
+                th = res.get("thread") or {}
+                thread_id = th.get("id") or source_thread_id
+                thread_source = str(th.get("source") or "vscode")
+                progress(f"resumed thread {thread_id} (source={thread_source})")
+
+            elif action == "fork":
+                assert source_thread_id is not None
+                th_params = {
+                    "threadId": source_thread_id,
+                    "cwd": str(cwd),
+                    "ephemeral": ephemeral,
+                }
+                if model:
+                    th_params["model"] = model
+                if sandbox:
+                    th_params["sandbox"] = sandbox
+                if approval_policy:
+                    th_params["approvalPolicy"] = approval_policy
+                if approvals_reviewer:
+                    th_params["approvalsReviewer"] = approvals_reviewer
+                res = client.request("thread/fork", th_params, timeout=30.0)
+                th = res.get("thread") or {}
+                thread_id = th.get("id")
+                thread_source = str(th.get("source") or "vscode")
+                progress(f"forked thread {source_thread_id[:8]} -> {thread_id} (source={thread_source})")
+
+            elif action == "review":
+                th_params = {
+                    "cwd": str(cwd),
+                    "ephemeral": ephemeral,
+                    "sandbox": "read-only",
+                    "approvalPolicy": "never",
+                }
+                if model:
+                    th_params["model"] = model
+                res = client.request("thread/start", th_params, timeout=30.0)
+                th = res.get("thread") or {}
+                thread_id = th.get("id")
+                thread_source = str(th.get("source") or "vscode")
+                progress(f"started review thread {thread_id} (source={thread_source}, model={model or 'config'})")
+
+            assert thread_id is not None
+
+            if action == "review":
+                assert review_target is not None
+                rev_res = client.request(
+                    "review/start",
+                    {
+                        "threadId": thread_id,
+                        "delivery": "inline",
+                        "target": review_target,
+                    },
+                    timeout=30.0,
+                )
+                turn_id = (rev_res.get("turn") or {}).get("id")
+            else:
+                assert prompt_text is not None
+                turn_params: dict[str, Any] = {
+                    "threadId": thread_id,
+                    "cwd": str(cwd),
+                    "input": build_user_inputs(prompt_text, images),
+                }
+                if model:
+                    turn_params["model"] = model
+                if effort:
+                    turn_params["effort"] = effort
+                if sandbox:
+                    turn_params["sandboxPolicy"] = build_sandbox_policy(sandbox, cwd, add_dirs)
+                if approval_policy:
+                    turn_params["approvalPolicy"] = approval_policy
+                if approvals_reviewer:
+                    turn_params["approvalsReviewer"] = approvals_reviewer
+                t_res = client.request("turn/start", turn_params, timeout=30.0)
+                turn_id = (t_res.get("turn") or {}).get("id")
+
+            turn_result = client.wait_for_turn(thread_id=thread_id, turn_id=turn_id, timeout=timeout)
+            stderr_tail = client.stderr_lines[-12:]
+            progress(f"turn finished: status={turn_result.get('turn_status')} ({round(time.monotonic() - t0, 1)}s)")
+
+    except TimeoutError as exc:
+        returncode = 124
+        exc_errors.append(str(exc))
+    except Exception as exc:
+        returncode = 1
+        exc_errors.append(str(exc))
+
+    duration = round(time.monotonic() - t0, 2)
+    last_message = turn_result.get("last_message") or ""
+    if last_message:
+        last_msg_path.write_text(last_message + "\n", encoding="utf-8")
+
+    fatal_errors = list(turn_result.get("fatal_errors") or []) + exc_errors
+    warnings = list(turn_result.get("warnings") or [])
+    turn_status = turn_result.get("turn_status", "failed" if returncode != 0 else "completed")
+    succeeded = (returncode == 0) and (turn_status == "completed") and (not fatal_errors)
+    if not succeeded and returncode == 0:
+        returncode = 1
+
+    result = {
+        "ok": succeeded,
+        "backend": "app-server",
+        "action": action,
+        "exit_code": returncode,
+        "duration_sec": duration,
+        "thread_id": thread_id,
+        "cwd": str(cwd.resolve()),
+        "model": model,
+        "effort": effort,
+        "sandbox": sandbox,
+        "thread_source": thread_source,
+        "label": label,
+        "codex_bin": codex_bin,
+        "codex_version": codex_ver,
+        "notes": notes,
+        "usage": turn_result.get("usage"),
+        "commands_run": turn_result.get("commands") or [],
+        "file_changes": turn_result.get("file_changes") or [],
+        "git_status": git_status_short(cwd),
+        "errors": fatal_errors,
+        "warnings": warnings,
+        "stderr_tail": stderr_tail,
+        "last_message": last_message,
+        "last_message_file": str(last_msg_path),
+        "jsonl_log_file": str(jsonl_log_path),
+        "stderr_log_file": str(stderr_log_path) if stderr_log_path.exists() else None,
+    }
+    return returncode, result
+
+
+# ---------------------------------------------------------------------------
+# Fallback `codex exec` CLI Backend (used for `--worktree` or `--backend exec`)
+# ---------------------------------------------------------------------------
+
+def parse_exec_jsonl_events(raw_lines: list[str]) -> dict[str, Any]:
     thread_id: str | None = None
     agent_messages: list[str] = []
     commands: list[dict[str, Any]] = []
@@ -366,14 +980,7 @@ def parse_jsonl_events(raw_lines: list[str]) -> dict[str, Any]:
     }
 
 
-def make_env() -> dict[str, str]:
-    env = os.environ.copy()
-    if env.get("TERM") in (None, "", "dumb"):
-        env["TERM"] = "xterm-256color"
-    return env
-
-
-def run_codex_invocation(
+def run_exec_invocation(
     action: str,
     cmd: list[str],
     cwd: Path,
@@ -414,7 +1021,7 @@ def run_codex_invocation(
     else:
         stderr_path = None
 
-    parsed = parse_jsonl_events(stdout_text.splitlines())
+    parsed = parse_exec_jsonl_events(stdout_text.splitlines())
 
     last_message = ""
     if last_msg_path.exists():
@@ -432,6 +1039,7 @@ def run_codex_invocation(
 
     result = {
         "ok": succeeded,
+        "backend": "exec",
         "action": action,
         "exit_code": returncode,
         "duration_sec": duration,
@@ -440,7 +1048,7 @@ def run_codex_invocation(
         "model": meta_out.get("model"),
         "effort": meta_out.get("effort"),
         "sandbox": meta_out.get("sandbox"),
-        "thread_source": meta_out.get("thread_source"),
+        "thread_source": "exec",
         "label": meta_out.get("label"),
         "codex_bin": meta_out.get("codex_bin"),
         "codex_version": meta_out.get("codex_version"),
@@ -459,6 +1067,10 @@ def run_codex_invocation(
     }
     return returncode, result
 
+
+# ---------------------------------------------------------------------------
+# State & Output Helpers
+# ---------------------------------------------------------------------------
 
 def record_thread_state(
     result: dict[str, Any],
@@ -482,6 +1094,7 @@ def record_thread_state(
         "model": result.get("model") or existing.get("model"),
         "effort": result.get("effort") or existing.get("effort"),
         "sandbox": result.get("sandbox") or existing.get("sandbox"),
+        "backend": result.get("backend") or existing.get("backend"),
         "thread_source": result.get("thread_source") or existing.get("thread_source"),
         "created_at": existing.get("created_at") or now,
         "updated_at": now,
@@ -510,7 +1123,7 @@ def print_result(result: dict[str, Any], as_json: bool) -> None:
     )
     print(
         f"sandbox/src   : {result.get('sandbox') or '(inherited)'} / "
-        f"{result.get('thread_source') or '(default)'}"
+        f"{result.get('thread_source') or '(default)'} (backend: {result.get('backend')})"
     )
     print(f"duration      : {result.get('duration_sec')}s  (cli: {result.get('codex_version')})")
     if result.get("label"):
@@ -554,7 +1167,6 @@ def print_result(result: dict[str, Any], as_json: bool) -> None:
 
     warns = result.get("warnings") or []
     if warns:
-        # Collapse repetitive reconnect notices into one concise note
         non_reconnect = [w for w in warns if not w.startswith("Reconnecting...")]
         reconnect_cnt = len(warns) - len(non_reconnect)
         summary_warns = list(non_reconnect)
@@ -581,6 +1193,10 @@ def print_result(result: dict[str, Any], as_json: bool) -> None:
     print(f"\n[artifacts] last_message={result['last_message_file']} | jsonl={result['jsonl_log_file']}")
 
 
+# ---------------------------------------------------------------------------
+# Subcommand Handlers
+# ---------------------------------------------------------------------------
+
 def cmd_start(args: argparse.Namespace) -> int:
     codex_bin, codex_ver = find_codex_bin()
     cwd = Path(args.cwd).expanduser().resolve()
@@ -597,11 +1213,64 @@ def cmd_start(args: argparse.Namespace) -> int:
         is_new_thread=True,
     )
 
+    backend = args.backend
+    if args.worktree and backend == "app-server":
+        backend = "exec"
+        notes.append("Switched to 'exec' backend because --worktree is a CLI-only option.")
+
     ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     ensure_dirs()
     last_msg_path = RUNS_DIR / f"{ts}_start.last.md"
     jsonl_log_path = RUNS_DIR / f"{ts}_start.jsonl"
 
+    if backend == "app-server":
+        if args.dry_run:
+            print(
+                json.dumps(
+                    {
+                        "backend": "app-server",
+                        "action": "start",
+                        "cwd": str(cwd),
+                        "model": model,
+                        "effort": effort,
+                        "sandbox": args.sandbox,
+                        "ephemeral": args.ephemeral,
+                        "images": args.image,
+                        "add_dir": args.add_dir,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
+        rc, result = run_app_server_action(
+            action="start",
+            codex_bin=codex_bin,
+            codex_ver=codex_ver,
+            cwd=cwd,
+            model=model,
+            effort=effort,
+            sandbox=args.sandbox,
+            no_approve_for_me=args.no_approve_for_me,
+            ephemeral=args.ephemeral,
+            extra_configs=args.config or [],
+            add_dirs=args.add_dir,
+            images=args.image,
+            prompt_text=prompt_text,
+            source_thread_id=None,
+            review_target=None,
+            label=args.label,
+            notes=notes,
+            timeout=args.timeout,
+            last_msg_path=last_msg_path,
+            jsonl_log_path=jsonl_log_path,
+        )
+        record_thread_state(result, prompt_text.strip().replace("\n", " "), ephemeral=args.ephemeral)
+        print_result(result, as_json=args.json_output)
+        return rc
+
+    # Fallback: exec backend
     cmd: list[str] = [
         codex_bin,
         "exec",
@@ -613,22 +1282,18 @@ def cmd_start(args: argparse.Namespace) -> int:
         "-C",
         str(cwd),
     ]
-
     if model:
         cmd += ["-m", model]
     if effort:
         cmd += ["-c", f'model_reasoning_effort="{effort}"']
 
-    sandbox = args.sandbox
-    if sandbox == "workspace-write" and not args.no_approve_for_me:
+    if args.sandbox == "workspace-write" and not args.no_approve_for_me:
         cmd += ["--approve-for-me"]
     else:
-        cmd += ["-s", sandbox]
-        if sandbox == "read-only":
+        cmd += ["-s", args.sandbox]
+        if args.sandbox == "read-only":
             cmd += ["-c", 'approval_policy="never"']
 
-    if args.thread_source:
-        cmd += ["--thread-source", args.thread_source]
     if args.ephemeral:
         cmd += ["--ephemeral"]
     if args.worktree:
@@ -641,14 +1306,13 @@ def cmd_start(args: argparse.Namespace) -> int:
         cmd += ["-i", str(Path(img).expanduser().resolve())]
     for cfg in args.config or []:
         cmd += ["-c", cfg]
-
     cmd.append("-")
 
     if args.dry_run:
-        print(json.dumps({"cmd": cmd, "cwd": str(cwd), "model": model, "effort": effort}, indent=2, ensure_ascii=False))
+        print(json.dumps({"backend": "exec", "cmd": cmd, "cwd": str(cwd)}, indent=2, ensure_ascii=False))
         return 0
 
-    rc, result = run_codex_invocation(
+    rc, result = run_exec_invocation(
         action="start",
         cmd=cmd,
         cwd=cwd,
@@ -659,8 +1323,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         meta_out={
             "model": model,
             "effort": effort,
-            "sandbox": sandbox,
-            "thread_source": args.thread_source,
+            "sandbox": args.sandbox,
             "label": args.label,
             "codex_bin": codex_bin,
             "codex_version": codex_ver,
@@ -678,18 +1341,24 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
     cwd = Path(args.cwd).expanduser().resolve() if args.cwd else None
     thread_id = None
-    if args.last:
-        thread_id = None
-    else:
+    if not args.last:
         probe_cwd = cwd or Path.cwd().resolve()
         thread_id = resolve_thread_id(state, args.thread, probe_cwd)
 
-    # If cwd not explicitly given, infer from tracked thread metadata when available
     if cwd is None:
         tracked = state.get("threads", {}).get(thread_id or "")
         if tracked and tracked.get("cwd") and Path(tracked["cwd"]).is_dir():
             cwd = Path(tracked["cwd"]).resolve()
-        else:
+        elif thread_id and CODEX_STATE_DB.exists():
+            try:
+                conn = sqlite3.connect(f"file:{CODEX_STATE_DB}?mode=ro", uri=True)
+                row = conn.execute("SELECT cwd FROM threads WHERE id = ?", (thread_id,)).fetchone()
+                conn.close()
+                if row and row[0] and Path(row[0]).is_dir():
+                    cwd = Path(row[0]).resolve()
+            except Exception:
+                pass
+        if cwd is None:
             cwd = Path.cwd().resolve()
 
     prompt_text = read_prompt(args.prompt, args.prompt_file)
@@ -702,12 +1371,83 @@ def cmd_resume(args: argparse.Namespace) -> int:
         is_new_thread=False,
     )
 
+    backend = args.backend
+    if args.last and backend == "app-server":
+        # Resolve latest desktop/tracked thread_id if --last used with app-server
+        if CODEX_STATE_DB.exists():
+            try:
+                conn = sqlite3.connect(f"file:{CODEX_STATE_DB}?mode=ro", uri=True)
+                row = conn.execute(
+                    "SELECT id FROM threads WHERE source NOT LIKE '{%' AND archived = 0 ORDER BY updated_at DESC LIMIT 1"
+                ).fetchone()
+                conn.close()
+                if row:
+                    thread_id = row[0]
+            except Exception:
+                pass
+        if not thread_id:
+            backend = "exec"
+
     ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     ensure_dirs()
-    tag = (thread_id[:8] if thread_id else "last")
+    tag = thread_id[:8] if thread_id else "last"
     last_msg_path = RUNS_DIR / f"{ts}_resume_{tag}.last.md"
     jsonl_log_path = RUNS_DIR / f"{ts}_resume_{tag}.jsonl"
+    tracked_meta = state.get("threads", {}).get(thread_id or "", {})
 
+    if backend == "app-server":
+        assert thread_id is not None
+        if args.dry_run:
+            print(
+                json.dumps(
+                    {
+                        "backend": "app-server",
+                        "action": "resume",
+                        "thread_id": thread_id,
+                        "cwd": str(cwd),
+                        "model": model,
+                        "effort": effort,
+                        "sandbox": args.sandbox,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
+        rc, result = run_app_server_action(
+            action="resume",
+            codex_bin=codex_bin,
+            codex_ver=codex_ver,
+            cwd=cwd,
+            model=model,
+            effort=effort,
+            sandbox=args.sandbox,
+            no_approve_for_me=args.no_approve_for_me,
+            ephemeral=args.ephemeral,
+            extra_configs=args.config or [],
+            add_dirs=None,
+            images=args.image,
+            prompt_text=prompt_text,
+            source_thread_id=thread_id,
+            review_target=None,
+            label=args.label or tracked_meta.get("label"),
+            notes=notes,
+            timeout=args.timeout,
+            last_msg_path=last_msg_path,
+            jsonl_log_path=jsonl_log_path,
+        )
+        if not result.get("model"):
+            result["model"] = tracked_meta.get("model")
+        if not result.get("effort"):
+            result["effort"] = tracked_meta.get("effort")
+        if not result.get("sandbox"):
+            result["sandbox"] = tracked_meta.get("sandbox")
+        record_thread_state(result, prompt_text.strip().replace("\n", " "), ephemeral=args.ephemeral)
+        print_result(result, as_json=args.json_output)
+        return rc
+
+    # Fallback: exec backend
     cmd: list[str] = [
         codex_bin,
         "exec",
@@ -718,7 +1458,6 @@ def cmd_resume(args: argparse.Namespace) -> int:
         "-o",
         str(last_msg_path),
     ]
-
     if args.last:
         cmd.append("--last")
     if args.all:
@@ -741,17 +1480,15 @@ def cmd_resume(args: argparse.Namespace) -> int:
         cmd += ["-i", str(Path(img).expanduser().resolve())]
     for cfg in args.config or []:
         cmd += ["-c", cfg]
-
     if thread_id and not args.last:
         cmd.append(thread_id)
     cmd.append("-")
 
     if args.dry_run:
-        print(json.dumps({"cmd": cmd, "cwd": str(cwd), "thread_id": thread_id}, indent=2, ensure_ascii=False))
+        print(json.dumps({"backend": "exec", "cmd": cmd, "cwd": str(cwd)}, indent=2, ensure_ascii=False))
         return 0
 
-    tracked_meta = state.get("threads", {}).get(thread_id or "", {})
-    rc, result = run_codex_invocation(
+    rc, result = run_exec_invocation(
         action="resume",
         cmd=cmd,
         cwd=cwd,
@@ -764,7 +1501,6 @@ def cmd_resume(args: argparse.Namespace) -> int:
             "model": model or tracked_meta.get("model"),
             "effort": effort or tracked_meta.get("effort"),
             "sandbox": args.sandbox or tracked_meta.get("sandbox"),
-            "thread_source": tracked_meta.get("thread_source"),
             "label": args.label or tracked_meta.get("label"),
             "codex_bin": codex_bin,
             "codex_version": codex_ver,
@@ -797,10 +1533,60 @@ def cmd_fork(args: argparse.Namespace) -> int:
         is_new_thread=False,
     )
 
+    backend = args.backend
+    if args.worktree and backend == "app-server":
+        backend = "exec"
+        notes.append("Switched to 'exec' backend because --worktree is a CLI-only option.")
+
     ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     ensure_dirs()
     last_msg_path = RUNS_DIR / f"{ts}_fork_{source_tid[:8]}.last.md"
     jsonl_log_path = RUNS_DIR / f"{ts}_fork_{source_tid[:8]}.jsonl"
+
+    if backend == "app-server":
+        if args.dry_run:
+            print(
+                json.dumps(
+                    {
+                        "backend": "app-server",
+                        "action": "fork",
+                        "source_thread": source_tid,
+                        "cwd": str(cwd),
+                        "model": model,
+                        "effort": effort,
+                        "sandbox": args.sandbox,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
+        rc, result = run_app_server_action(
+            action="fork",
+            codex_bin=codex_bin,
+            codex_ver=codex_ver,
+            cwd=cwd,
+            model=model,
+            effort=effort,
+            sandbox=args.sandbox,
+            no_approve_for_me=args.no_approve_for_me,
+            ephemeral=args.ephemeral,
+            extra_configs=args.config or [],
+            add_dirs=None,
+            images=None,
+            prompt_text=prompt_text,
+            source_thread_id=source_tid,
+            review_target=None,
+            label=args.label,
+            notes=notes,
+            timeout=args.timeout,
+            last_msg_path=last_msg_path,
+            jsonl_log_path=jsonl_log_path,
+        )
+        record_thread_state(result, prompt_text.strip().replace("\n", " "), ephemeral=args.ephemeral)
+        print_result(result, as_json=args.json_output)
+        return rc
 
     cmd: list[str] = [
         codex_bin,
@@ -820,8 +1606,6 @@ def cmd_fork(args: argparse.Namespace) -> int:
         cmd += ["-c", f'sandbox_mode="{args.sandbox}"']
         if args.sandbox == "read-only":
             cmd += ["-c", 'approval_policy="never"']
-    if args.thread_source:
-        cmd += ["--thread-source", args.thread_source]
     if args.worktree:
         cmd += ["--worktree"]
     if args.ephemeral:
@@ -830,14 +1614,13 @@ def cmd_fork(args: argparse.Namespace) -> int:
         cmd += ["--skip-git-repo-check"]
     for cfg in args.config or []:
         cmd += ["-c", cfg]
-
     cmd += [source_tid, "-"]
 
     if args.dry_run:
-        print(json.dumps({"cmd": cmd, "cwd": str(cwd), "source_thread": source_tid}, indent=2, ensure_ascii=False))
+        print(json.dumps({"backend": "exec", "cmd": cmd, "cwd": str(cwd)}, indent=2, ensure_ascii=False))
         return 0
 
-    rc, result = run_codex_invocation(
+    rc, result = run_exec_invocation(
         action="fork",
         cmd=cmd,
         cwd=cwd,
@@ -849,7 +1632,6 @@ def cmd_fork(args: argparse.Namespace) -> int:
             "model": model,
             "effort": effort,
             "sandbox": args.sandbox,
-            "thread_source": args.thread_source,
             "label": args.label,
             "codex_bin": codex_bin,
             "codex_version": codex_ver,
@@ -881,6 +1663,61 @@ def cmd_review(args: argparse.Namespace) -> int:
     last_msg_path = RUNS_DIR / f"{ts}_review.last.md"
     jsonl_log_path = RUNS_DIR / f"{ts}_review.jsonl"
 
+    if args.backend == "app-server":
+        if args.base:
+            target: dict[str, Any] = {"type": "baseBranch", "branch": args.base}
+        elif args.commit:
+            target = {"type": "commit", "sha": args.commit}
+            if args.title:
+                target["title"] = args.title
+        elif prompt_text:
+            target = {"type": "custom", "instructions": prompt_text}
+        else:
+            target = {"type": "uncommittedChanges"}
+
+        if args.dry_run:
+            print(
+                json.dumps(
+                    {
+                        "backend": "app-server",
+                        "action": "review",
+                        "cwd": str(cwd),
+                        "model": model,
+                        "effort": effort,
+                        "target": target,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
+        rc, result = run_app_server_action(
+            action="review",
+            codex_bin=codex_bin,
+            codex_ver=codex_ver,
+            cwd=cwd,
+            model=model,
+            effort=effort,
+            sandbox="read-only",
+            no_approve_for_me=False,
+            ephemeral=args.ephemeral,
+            extra_configs=args.config or [],
+            add_dirs=None,
+            images=None,
+            prompt_text=None,
+            source_thread_id=None,
+            review_target=target,
+            label=args.label or "review",
+            notes=notes,
+            timeout=args.timeout,
+            last_msg_path=last_msg_path,
+            jsonl_log_path=jsonl_log_path,
+        )
+        record_thread_state(result, (prompt_text or f"[review: {target['type']}]").strip().replace("\n", " "), ephemeral=args.ephemeral)
+        print_result(result, as_json=args.json_output)
+        return rc
+
     cmd: list[str] = [
         codex_bin,
         "exec",
@@ -904,23 +1741,20 @@ def cmd_review(args: argparse.Namespace) -> int:
         cmd += ["--commit", args.commit]
     if args.title:
         cmd += ["--title", args.title]
-    if args.thread_source:
-        cmd += ["--thread-source", args.thread_source]
     if args.ephemeral:
         cmd += ["--ephemeral"]
     if not is_git_repo(cwd) or args.skip_git_repo_check:
         cmd += ["--skip-git-repo-check"]
     for cfg in args.config or []:
         cmd += ["-c", cfg]
-
     if prompt_text:
         cmd.append("-")
 
     if args.dry_run:
-        print(json.dumps({"cmd": cmd, "cwd": str(cwd), "model": model, "effort": effort}, indent=2, ensure_ascii=False))
+        print(json.dumps({"backend": "exec", "cmd": cmd, "cwd": str(cwd)}, indent=2, ensure_ascii=False))
         return 0
 
-    rc, result = run_codex_invocation(
+    rc, result = run_exec_invocation(
         action="review",
         cmd=cmd,
         cwd=cwd,
@@ -932,7 +1766,6 @@ def cmd_review(args: argparse.Namespace) -> int:
             "model": model,
             "effort": effort,
             "sandbox": "read-only",
-            "thread_source": args.thread_source,
             "label": args.label or "review",
             "codex_bin": codex_bin,
             "codex_version": codex_ver,
@@ -960,7 +1793,7 @@ def cmd_threads(args: argparse.Namespace) -> int:
                 params.append(str(Path(args.cwd).expanduser().resolve()))
             params.append(args.limit)
             sql = (
-                "SELECT id, source, title, cwd, datetime(updated_at, 'unixepoch', 'localtime') AS updated "
+                "SELECT id, source, originator, title, cwd, datetime(updated_at, 'unixepoch', 'localtime') AS updated "
                 f"FROM threads WHERE {' AND '.join(where)} ORDER BY updated_at DESC LIMIT ?"
             )
             rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
@@ -977,7 +1810,8 @@ def cmd_threads(args: argparse.Namespace) -> int:
         print(f"=== Recent Codex Threads from ~/.codex/state_5.sqlite ({len(rows)}) ===")
         for r in rows:
             title = (r.get("title") or "(untitled)").replace("\n", " ")[:70]
-            print(f"- {r['id']} | {r['updated']} | [{r['source']}] {title}")
+            orig = f"/{r['originator']}" if r.get("originator") else ""
+            print(f"- {r['id']} | {r['updated']} | [{r['source']}{orig}] {title}")
             print(f"    cwd: {r['cwd']}")
         return 0
 
@@ -1000,9 +1834,10 @@ def cmd_threads(args: argparse.Namespace) -> int:
     print(f"=== Bridge-Tracked Codex Threads ({len(items)}) ===")
     for it in items:
         lbl = f" ({it['label']})" if it.get("label") else ""
+        src = it.get("thread_source") or "?"
         print(
             f"- {it['thread_id']}{lbl} | {it.get('updated_at')} | "
-            f"{it.get('model')}/{it.get('effort')} | turns={it.get('turn_count', 1)}"
+            f"{it.get('model')}/{it.get('effort')} | src={src} | turns={it.get('turn_count', 1)}"
         )
         print(f"    cwd   : {it.get('cwd')}")
         print(f"    prompt: {it.get('last_prompt_preview')}")
@@ -1020,6 +1855,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         timeout=5,
     )
     info = {
+        "bridge_version": BRIDGE_VERSION,
+        "default_backend": "app-server (native source=vscode, ChatGPT Desktop visible)",
         "selected_codex_bin": codex_bin,
         "selected_codex_version": codex_ver,
         "login_status": (login_proc.stdout or login_proc.stderr).strip(),
@@ -1042,65 +1879,65 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="codex_bridge.py",
-        description="Bridge for Gemini (Antigravity) to orchestrate GPT via Codex CLI.",
+        description="Bridge for Gemini (Antigravity) to orchestrate GPT via Codex app-server / CLI.",
     )
     sub = p.add_subparsers(dest="command", required=True)
 
-    def add_common_exec_flags(sp: argparse.ArgumentParser, default_tier: str | None, default_effort: str | None) -> None:
+    def add_common_exec_flags(sp: argparse.ArgumentParser, default_tier: str | None) -> None:
         sp.add_argument("--cwd", default=None, help="Target working directory (default: current directory)")
+        sp.add_argument("--backend", choices=VALID_BACKENDS, default="app-server", help="Protocol backend (default: app-server for Desktop visibility)")
         sp.add_argument("--tier", choices=sorted(TIER_MODELS.keys()), default=default_tier, help="Difficulty tier -> model preset")
         sp.add_argument("--model", "-m", default=None, help="Explicit Codex model slug override")
-        sp.add_argument("--effort", choices=VALID_EFFORTS, default=default_effort, help="Reasoning effort (default: max on start/review)")
+        sp.add_argument("--effort", choices=VALID_EFFORTS, default=None, help="Reasoning effort (default: max on start/review; inherited on resume/fork)")
         sp.add_argument("--prompt", default=None, help="Prompt text, or '-' to read from stdin")
         sp.add_argument("--prompt-file", default=None, help="Read prompt from UTF-8 text file")
         sp.add_argument("--label", default=None, help="Short human label for tracking this thread")
         sp.add_argument("--ephemeral", action="store_true", help="Do not persist session files to disk")
-        sp.add_argument("--skip-git-repo-check", action="store_true", help="Force --skip-git-repo-check")
+        sp.add_argument("--skip-git-repo-check", action="store_true", help="Force --skip-git-repo-check (exec backend)")
         sp.add_argument("-c", "--config", action="append", default=[], help="Extra codex -c key=value overrides")
         sp.add_argument("--timeout", type=int, default=None, help="Optional timeout in seconds")
         sp.add_argument("--json-output", action="store_true", help="Print structured JSON instead of text summary")
-        sp.add_argument("--dry-run", action="store_true", help="Print resolved codex command without executing")
+        sp.add_argument("--dry-run", action="store_true", help="Print resolved invocation without executing")
 
     # start
     sp_start = sub.add_parser("start", help="Start a new Codex thread")
-    add_common_exec_flags(sp_start, default_tier="standard", default_effort=None)
+    add_common_exec_flags(sp_start, default_tier="standard")
     sp_start.set_defaults(cwd=".")
     sp_start.add_argument("--sandbox", "-s", choices=VALID_SANDBOXES, default="workspace-write", help="Sandbox mode (default: workspace-write)")
-    sp_start.add_argument("--no-approve-for-me", action="store_true", help="Disable --approve-for-me in workspace-write mode")
-    sp_start.add_argument("--thread-source", default="vscode", help="Thread source classification (default: vscode for ChatGPT Desktop visibility)")
-    sp_start.add_argument("--worktree", action="store_true", help="Run in a managed Git worktree")
+    sp_start.add_argument("--no-approve-for-me", action="store_true", help="Disable auto_review approval routing in workspace-write mode")
+    sp_start.add_argument("--worktree", action="store_true", help="Run in a managed Git worktree (uses exec backend)")
     sp_start.add_argument("--add-dir", action="append", default=[], help="Additional writable directory")
-    sp_start.add_argument("-i", "--image", action="append", default=[], help="Attach image file(s)")
+    sp_start.add_argument("-i", "--image", action="append", default=[], help="Attach local image file(s)")
     sp_start.set_defaults(func=cmd_start)
 
     # resume
     sp_res = sub.add_parser("resume", help="Continue an existing Codex thread")
-    add_common_exec_flags(sp_res, default_tier=None, default_effort=None)
+    add_common_exec_flags(sp_res, default_tier=None)
     sp_res.add_argument("--thread", "-t", default=None, help="Thread UUID, prefix, or bridge label (default: latest for cwd)")
-    sp_res.add_argument("--last", action="store_true", help="Pass --last to codex exec resume")
-    sp_res.add_argument("--all", action="store_true", help="Disable cwd filtering when resolving session")
+    sp_res.add_argument("--last", action="store_true", help="Resume the most recent thread")
+    sp_res.add_argument("--all", action="store_true", help="Disable cwd filtering (exec backend)")
     sp_res.add_argument("--sandbox", "-s", choices=VALID_SANDBOXES, default=None, help="Optional sandbox override on resume")
-    sp_res.add_argument("-i", "--image", action="append", default=[], help="Attach image file(s)")
+    sp_res.add_argument("--no-approve-for-me", action="store_true", help="Disable auto_review approval routing")
+    sp_res.add_argument("-i", "--image", action="append", default=[], help="Attach local image file(s)")
     sp_res.set_defaults(func=cmd_resume)
 
     # fork
     sp_fork = sub.add_parser("fork", help="Fork an existing Codex thread into a new branch")
-    add_common_exec_flags(sp_fork, default_tier=None, default_effort=None)
+    add_common_exec_flags(sp_fork, default_tier=None)
     sp_fork.add_argument("--thread", "-t", default=None, help="Source thread UUID, prefix, or label")
     sp_fork.add_argument("--sandbox", "-s", choices=VALID_SANDBOXES, default=None, help="Optional sandbox override")
-    sp_fork.add_argument("--thread-source", default="vscode", help="Thread source classification (default: vscode)")
-    sp_fork.add_argument("--worktree", action="store_true", help="Run forked thread in a managed Git worktree")
+    sp_fork.add_argument("--no-approve-for-me", action="store_true", help="Disable auto_review approval routing")
+    sp_fork.add_argument("--worktree", action="store_true", help="Run forked thread in a managed Git worktree (uses exec backend)")
     sp_fork.set_defaults(func=cmd_fork)
 
     # review
     sp_rev = sub.add_parser("review", help="Run a non-interactive read-only Codex code review")
-    add_common_exec_flags(sp_rev, default_tier="hard", default_effort=None)
+    add_common_exec_flags(sp_rev, default_tier="hard")
     sp_rev.set_defaults(cwd=".")
     sp_rev.add_argument("--uncommitted", action="store_true", help="Review uncommitted changes")
     sp_rev.add_argument("--base", default=None, help="Review changes against base branch")
     sp_rev.add_argument("--commit", default=None, help="Review a specific commit SHA")
     sp_rev.add_argument("--title", default=None, help="Optional title for the review")
-    sp_rev.add_argument("--thread-source", default="vscode", help="Thread source classification (default: vscode)")
     sp_rev.set_defaults(func=cmd_review)
 
     # threads

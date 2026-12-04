@@ -139,7 +139,7 @@ python3 "$BRIDGE" doctor
 ## Execution & Safety Rules
 
 1. **Long-running async calls**: Codex `max`/`ultra` turns frequently run 1–10+ minutes. Run `codex_bridge.py` with `WaitMsBeforeAsync: 10000` and `NotificationTimeoutSeconds: 300` (or `600` for large refactors). If it backgrounds, **stop calling tools and wait for reactive wakeup** — never poll in a loop.
-2. **Desktop visibility**: `start`, `fork`, and `review` default to `--thread-source vscode` so sessions persist into `~/.codex/state_5.sqlite` alongside ChatGPT Desktop threads. Use `--ephemeral` only for throwaway checks.
+2. **Desktop visibility**: By default, `codex_bridge.py` speaks the official `codex app-server --listen stdio://` JSON-RPC protocol, which natively persists sessions with `source = vscode` so they appear directly in **ChatGPT Desktop**. It also streams live progress lines to stderr. Use `--backend exec` only if you need the legacy CLI fallback (automatically chosen for `--worktree`), and `--ephemeral` only for throwaway runs.
 3. **Avoid write-lock collisions**: Do not send a `resume` to a thread that the user is actively streaming in ChatGPT Desktop at the exact same moment.
 4. **Full traces**: Every run archives raw JSONL events and full final output under `~/.gemini/antigravity/codex-bridge/runs/`. Only read those files if the compact stdout summary lacks a detail you need.
 5. **Translate results**: After Codex finishes, inspect the summary (and optionally run a quick `git diff --stat` if unsure) and report back to the user in clear, concise human language.

@@ -4,7 +4,7 @@
 
 - **对人说人话（Gemini in Antigravity）**：负责日常沟通、澄清模糊想法、方案权衡、整理硬核任务单、以及把结果翻译成清晰的人话汇报。
 - **对 GPT 说机器语（Codex CLI on ChatGPT Pro）**：负责高强度重活——大仓库只读排查、代码编写与重构、测试调试循环、深度代码审查，并在同一条线程里持续微调。
-- **桌面端无缝联动**：默认将派单线程标记为 `--thread-source vscode` 并写入本机 `~/.codex` 会话库，同时支持用 `threads --from-desktop` 直接接管 ChatGPT 桌面端里聊到一半的线程。
+- **桌面端无缝联动**：默认通过官方 `codex app-server --listen stdio://` JSON-RPC 2.0 协议派单，原生以交互源（`source = vscode`）写入 `~/.codex`，会话直接出现在 ChatGPT 桌面端侧边栏并可实时输出执行进度；同时支持用 `threads --from-desktop` 直接接管桌面端里聊到一半的线程。
 - **一键开关**：打包为原生 Antigravity 插件，想切回纯 Gemini 时在插件页一键关闭即可，不污染全局配置与项目 Git 仓库。
 
 ## 目录结构
