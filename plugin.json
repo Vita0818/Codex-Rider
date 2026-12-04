@@ -1,0 +1,21 @@
+{
+  "name": "codex-rider",
+  "displayName": "Codex-Rider",
+  "version": "0.1.0",
+  "description": "Let Gemini (Antigravity) ride GPT (Codex CLI): talk naturally with Gemini while delegating heavy coding, debugging, codebase research, and reviews to persistent Codex threads.",
+  "author": {
+    "name": "Vita0818",
+    "url": "https://github.com/Vita0818"
+  },
+  "homepage": "https://github.com/Vita0818/Codex-Rider",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Vita0818/Codex-Rider"
+  },
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "先别改代码，我聊聊想法，确定方案后再派给 Codex 动手",
+    "用只读模式让 Codex 排查当前项目的核心问题，给我人话总结",
+    "看看我 ChatGPT 桌面端最近的 Codex 线程，挑一个接着做"
+  ]
+}

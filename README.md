@@ -1,0 +1,101 @@
+# Codex-Rider
+
+一个面向 **Antigravity** 的本地插件，实现 **「Gemini 骑 GPT」** 协同工作流：
+
+- **对人说人话（Gemini in Antigravity）**：负责日常沟通、澄清模糊想法、方案权衡、整理硬核任务单、以及把结果翻译成清晰的人话汇报。
+- **对 GPT 说机器语（Codex CLI on ChatGPT Pro）**：负责高强度重活——大仓库只读排查、代码编写与重构、测试调试循环、深度代码审查，并在同一条线程里持续微调。
+- **桌面端无缝联动**：默认将派单线程标记为 `--thread-source vscode` 并写入本机 `~/.codex` 会话库，同时支持用 `threads --from-desktop` 直接接管 ChatGPT 桌面端里聊到一半的线程。
+- **一键开关**：打包为原生 Antigravity 插件，想切回纯 Gemini 时在插件页一键关闭即可，不污染全局配置与项目 Git 仓库。
+
+## 目录结构
+
+```text
+Codex-Rider/
+├── plugin.json                             # Antigravity 插件清单
+├── assets/logo.svg                         # 插件图标
+├── rules/
+│   └── AGENTS.md                           # 常驻分工协议（插件开启时生效）
+└── skills/
+    └── codex-bridge/
+        ├── SKILL.md                        # Codex CLI 操控手册（按需加载）
+        └── scripts/
+            └── codex_bridge.py             # 桥接脚本（自动选最新 CLI、管线程、省上下文）
+```
+
+## 默认模型分档（推理强度默认 `max`）
+
+| 档位 (`--tier`) | 默认模型 | 上下文 | 默认推理 | 适用场景 |
+| :--- | :--- | :--- | :--- | :--- |
+| `easy` | `gpt-6-luna` | 272K | `max` | 单文件小改、轻量脚本、简单配置调整 |
+| `standard` *(默认)* | `gpt-6.2-sol` | 500K | `max` | 常规功能开发、多文件改动、大型仓库通读 |
+| `hard` | `gpt-6.2-astra` | 272K | `max` | 复杂排错、架构重构、严密推导、代码审查（可按需升 `ultra`） |
+| `visual` | `gpt-6.1-terra` | 500K | `max` | 带截图（`-i`）的 UI / 排版诊断 |
+| `config` | 继承 `~/.codex/config.toml` | — | 继承 | 完全跟随你本机 Codex 默认设置 |
+
+> 如需自定义各档位映射，可在 `~/.gemini/antigravity/codex-bridge/config.json` 中覆盖（无需修改源码）：
+>
+> ```json
+> {
+>   "default_effort": "max",
+>   "tiers": {
+>     "easy": "gpt-6-luna",
+>     "standard": "gpt-6.2-sol",
+>     "hard": "gpt-6.2-astra",
+>     "visual": "gpt-6.1-terra"
+>   }
+> }
+> ```
+
+## 安装与开发联动
+
+前提：本机已安装 Antigravity 与 Codex CLI（独立版、daemon 版或 ChatGPT 桌面端内置版均可），且已完成 `codex login`。
+
+将仓库软链到 Antigravity 全局插件目录即可热加载：
+
+```bash
+ln -s /path/to/Codex-Rider ~/.gemini/config/plugins/codex-rider
+```
+
+验证环境：
+
+```bash
+python3 ~/.gemini/config/plugins/codex-rider/skills/codex-bridge/scripts/codex_bridge.py doctor
+```
+
+## 常用桥接命令
+
+```bash
+BRIDGE="$HOME/.gemini/config/plugins/codex-rider/skills/codex-bridge/scripts/codex_bridge.py"
+
+# 1. 新建任务线程（默认 standard / max / workspace-write / 桌面端可见）
+python3 "$BRIDGE" start --cwd /path/to/repo --label "fix-spacing" <<'EOF'
+Goal: ...
+Constraints: ...
+Verification: ...
+EOF
+
+# 2. 只读深挖代码库（绝不改文件）
+python3 "$BRIDGE" start --cwd /path/to/repo --sandbox read-only --prompt "定位 xxx 的根因，给出文件路径与行号"
+
+# 3. 同一线程继续微调
+python3 "$BRIDGE" resume --cwd /path/to/repo --prompt "行宽可以，段距稍微收紧一点"
+
+# 4. 独立只读 Code Review（默认 hard / max）
+python3 "$BRIDGE" review --cwd /path/to/repo --uncommitted
+
+# 5. 查看桥接线程或 ChatGPT 桌面端现有线程
+python3 "$BRIDGE" threads
+python3 "$BRIDGE" threads --from-desktop --limit 10
+```
+
+## 状态与日志存放
+
+所有运行状态与完整日志均存放在 `~/.gemini/antigravity/codex-bridge/`（**绝不污染目标项目仓库**）：
+
+- `state.json`：按工作目录记录的活跃 `thread_id` 与元数据
+- `runs/*.jsonl`：完整 Codex JSONL 事件流归档
+- `runs/*.last.md`：每轮 Codex 的完整最终回复
+
+## License
+
+MIT

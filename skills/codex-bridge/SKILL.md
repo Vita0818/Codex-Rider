@@ -1,0 +1,145 @@
+---
+name: codex-bridge
+description: >-
+  Orchestrate local GPT execution via Codex CLI (`codex_bridge.py`). Use whenever
+  delegating coding, refactoring, debugging, deep codebase investigation, code review,
+  or continuing/inspecting ChatGPT Desktop Codex threads.
+---
+
+# Codex Bridge Runbook
+
+Use [codex_bridge.py](./scripts/codex_bridge.py) to dispatch work to local Codex CLI, track thread IDs per workspace, and collect compact summaries without polluting git repositories or burning Antigravity context.
+
+```bash
+BRIDGE="$HOME/.gemini/config/plugins/codex-rider/skills/codex-bridge/scripts/codex_bridge.py"
+```
+
+## Model Tiers (Default Effort: `max`)
+
+Pick `--tier` by task difficulty (or override explicitly with `--model` / `--effort`):
+
+| Tier | Model | Context | Default Effort | Use For |
+| :--- | :--- | :--- | :--- | :--- |
+| `easy` | `gpt-6-luna` | 272K | `max` | Small single-file edits, quick helper scripts, minor config tweaks |
+| `standard` *(default)* | `gpt-6.2-sol` | 500K | `max` | Everyday feature implementation, multi-file changes, large-repo reading |
+| `hard` | `gpt-6.2-astra` | 272K | `max` (`ultra` if stuck) | Hard debugging, architecture refactors, math/algorithm proofs, code reviews |
+| `visual` | `gpt-6.1-terra` | 500K | `max` | Screenshot-driven UI/layout diagnosis (`-i /path/to/img.png`) |
+| `config` | *(inherit `~/.codex/config.toml`)* | — | `config` | Follow user's Codex desktop defaults untouched |
+
+## Core Commands
+
+Always pipe multi-line briefs over stdin (`<<'EOF'`) to avoid shell-escaping bugs.
+
+### 1. Start a New Thread (`start`)
+
+**Code editing / fixing / testing (`workspace-write`, default):**
+
+```bash
+python3 "$BRIDGE" start \
+  --cwd /path/to/repo \
+  --tier standard \
+  --label "short-task-slug" <<'EOF'
+Goal:
+<exact outcome>
+
+Scope & Anchors:
+- Target files/modules: ...
+
+Hard Constraints & Non-Goals:
+- Do NOT modify ...
+- Preserve existing ...
+
+Verification:
+- Run <exact test/build command> and confirm exit 0.
+
+Report Back:
+- Modified files, verification commands & results, and any residual risks or assumptions.
+EOF
+```
+
+**Deep codebase investigation / root-cause analysis (`read-only` — guaranteed no edits):**
+
+```bash
+python3 "$BRIDGE" start \
+  --cwd /path/to/repo \
+  --tier standard \
+  --sandbox read-only \
+  --label "investigate-xyz" <<'EOF'
+Goal:
+Investigate why <symptom> happens and propose concrete fix options. Do NOT edit files.
+
+Evidence Required:
+- Cite exact file paths, symbol names, and line numbers.
+- State what is verified vs inferred.
+EOF
+```
+
+**Visual / UI inspection with screenshot (`-i`):**
+
+```bash
+python3 "$BRIDGE" start \
+  --cwd /path/to/repo \
+  --tier visual \
+  --sandbox read-only \
+  -i /abs/path/to/screenshot.png \
+  --label "ui-audit" <<'EOF'
+Inspect the attached screenshot against the styling/layout code and identify exact CSS/layout causes.
+EOF
+```
+
+**High-risk refactor in isolated Git worktree:** add `--worktree`.
+
+### 2. Follow Up on the Same Thread (`resume`)
+
+Omit `--thread` to automatically resume the latest tracked thread for `--cwd`, or pass `--thread <uuid|prefix|label>`. Model and effort are inherited unless explicitly overridden (e.g., escalating to `--tier hard`).
+
+```bash
+python3 "$BRIDGE" resume \
+  --cwd /path/to/repo \
+  --thread <thread_id_or_label> <<'EOF'
+Adjustment:
+Keep the line width as implemented, but reduce paragraph spacing slightly (e.g., from 1.4em to 1.15em). Re-verify and confirm no other styles changed.
+EOF
+```
+
+### 3. Explore an Alternative Branch (`fork`)
+
+```bash
+python3 "$BRIDGE" fork \
+  --cwd /path/to/repo \
+  --thread <source_thread_id> \
+  --label "alt-approach" <<'EOF'
+Try an alternative approach using ... without touching the original thread.
+EOF
+```
+
+### 4. Non-Interactive Code Review (`review`)
+
+Defaults to `--tier hard` (`gpt-6.2-astra`, `max`) and `read-only` sandbox:
+
+```bash
+python3 "$BRIDGE" review --cwd /path/to/repo --uncommitted
+python3 "$BRIDGE" review --cwd /path/to/repo --base main
+python3 "$BRIDGE" review --cwd /path/to/repo --commit <sha>
+```
+
+### 5. Inspect Tracked or ChatGPT Desktop Threads (`threads` / `doctor`)
+
+```bash
+# Threads started through this bridge
+python3 "$BRIDGE" threads --cwd /path/to/repo
+
+# Recent threads from ChatGPT Desktop (~/.codex/state_5.sqlite) for seamless takeover
+python3 "$BRIDGE" threads --from-desktop --limit 10
+
+# Quick health check (selected codex binary, version, login, daemon)
+python3 "$BRIDGE" doctor
+```
+
+## Execution & Safety Rules
+
+1. **Long-running async calls**: Codex `max`/`ultra` turns frequently run 1–10+ minutes. Run `codex_bridge.py` with `WaitMsBeforeAsync: 10000` and `NotificationTimeoutSeconds: 300` (or `600` for large refactors). If it backgrounds, **stop calling tools and wait for reactive wakeup** — never poll in a loop.
+2. **Desktop visibility**: `start`, `fork`, and `review` default to `--thread-source vscode` so sessions persist into `~/.codex/state_5.sqlite` alongside ChatGPT Desktop threads. Use `--ephemeral` only for throwaway checks.
+3. **Avoid write-lock collisions**: Do not send a `resume` to a thread that the user is actively streaming in ChatGPT Desktop at the exact same moment.
+4. **Full traces**: Every run archives raw JSONL events and full final output under `~/.gemini/antigravity/codex-bridge/runs/`. Only read those files if the compact stdout summary lacks a detail you need.
+5. **Translate results**: After Codex finishes, inspect the summary (and optionally run a quick `git diff --stat` if unsure) and report back to the user in clear, concise human language.

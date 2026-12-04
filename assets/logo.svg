@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="riderGrad" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4285F4"/>
+      <stop offset="52%" stop-color="#7C5CFF"/>
+      <stop offset="100%" stop-color="#10A37F"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="104" height="104" rx="26" fill="url(#riderGrad)"/>
+  <!-- Upper spark (Gemini communicator/orchestrator) -->
+  <path d="M64 27 C66.2 38.5 71.5 43.8 83 46 C71.5 48.2 66.2 53.5 64 65 C61.8 53.5 56.5 48.2 45 46 C56.5 43.8 61.8 38.5 64 27 Z" fill="#FFFFFF"/>
+  <!-- Rein / relay arcs -->
+  <path d="M40 72 C48 63 80 63 88 72" fill="none" stroke="#FFFFFF" stroke-width="5" stroke-linecap="round" opacity="0.9"/>
+  <!-- Lower execution engine hex / terminal bar (Codex GPT) -->
+  <rect x="33" y="76" width="62" height="24" rx="12" fill="#0F172A" fill-opacity="0.28" stroke="#FFFFFF" stroke-width="4"/>
+  <path d="M47 84 L55 88 L47 92" fill="none" stroke="#FFFFFF" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="61" y1="92" x2="78" y2="92" stroke="#FFFFFF" stroke-width="3.6" stroke-linecap="round"/>
+</svg>
