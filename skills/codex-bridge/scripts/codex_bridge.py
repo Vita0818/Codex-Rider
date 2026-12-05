@@ -30,11 +30,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-BRIDGE_VERSION = "0.2.1"
+BRIDGE_VERSION = "0.2.2"
 BRIDGE_HOME = Path.home() / ".gemini" / "antigravity" / "codex-bridge"
 STATE_FILE = BRIDGE_HOME / "state.json"
 USER_CONFIG_FILE = BRIDGE_HOME / "config.json"
 RUNS_DIR = BRIDGE_HOME / "runs"
+FALLBACK_SCRATCH_ROOT = BRIDGE_HOME / "scratch"
+DESKTOP_SCRATCH_ROOT = Path.home() / "Documents" / "Codex"
 CODEX_STATE_DB = Path.home() / ".codex" / "state_5.sqlite"
 
 DEFAULT_TIER_MODELS: dict[str, str | None] = {
@@ -57,9 +59,10 @@ VALID_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
 VALID_BACKENDS = ("app-server", "exec")
 
 
-def load_user_config() -> tuple[dict[str, str | None], str]:
+def load_user_config() -> tuple[dict[str, str | None], str, Path]:
     tiers = dict(DEFAULT_TIER_MODELS)
     default_effort = "max"
+    scratch_root = Path(os.environ.get("CODEX_SCRATCH_ROOT") or DESKTOP_SCRATCH_ROOT).expanduser()
     if USER_CONFIG_FILE.exists():
         try:
             cfg = json.loads(USER_CONFIG_FILE.read_text(encoding="utf-8"))
@@ -70,9 +73,87 @@ def load_user_config() -> tuple[dict[str, str | None], str]:
                             tiers[k] = v
                 if isinstance(cfg.get("default_effort"), str) and cfg["default_effort"] in VALID_EFFORTS:
                     default_effort = cfg["default_effort"]
+                if isinstance(cfg.get("scratch_root"), str) and cfg["scratch_root"].strip():
+                    scratch_root = Path(cfg["scratch_root"]).expanduser()
         except Exception:
             pass
-    return tiers, default_effort
+    return tiers, default_effort, scratch_root
+
+
+def slugify_scratch_name(label: str | None, title: str | None) -> str:
+    raw = (label or title or "").strip().lower()
+    slug = re.sub(r"[^a-z0-9_-]+", "-", raw).strip("-_")
+    if len(slug) > 40:
+        slug = slug[:40].rstrip("-_")
+    if not slug:
+        slug = f"chat-{dt.datetime.now().strftime('%H%M%S')}"
+    return slug
+
+
+def check_scratch_root_accessible(root: Path) -> bool:
+    try:
+        if root.exists():
+            os.listdir(root)
+            return os.access(root, os.W_OK | os.X_OK)
+        parent = root.parent
+        if parent.exists():
+            os.listdir(parent)
+            return os.access(parent, os.W_OK | os.X_OK)
+        return False
+    except OSError:
+        return False
+
+
+def allocate_scratch_dir(
+    label: str | None,
+    title: str | None,
+    dry_run: bool = False,
+) -> tuple[Path, list[str]]:
+    _, _, preferred_root = load_user_config()
+    notes: list[str] = []
+    date_str = dt.datetime.now().strftime("%Y-%m-%d")
+    base_slug = slugify_scratch_name(label, title)
+
+    def pick_unique(day_dir: Path) -> Path:
+        cand = day_dir / base_slug
+        if not cand.exists():
+            return cand
+        for idx in range(2, 100):
+            cand = day_dir / f"{base_slug}-{idx}"
+            if not cand.exists():
+                return cand
+        return day_dir / f"{base_slug}-{dt.datetime.now().strftime('%H%M%S')}"
+
+    if check_scratch_root_accessible(preferred_root):
+        day_dir = preferred_root / date_str
+        if dry_run:
+            target = pick_unique(day_dir) if day_dir.exists() else (day_dir / base_slug)
+            return target, notes
+        try:
+            day_dir.mkdir(parents=True, exist_ok=True)
+            target = pick_unique(day_dir)
+            target.mkdir(parents=True, exist_ok=True)
+            return target.resolve(), notes
+        except OSError as exc:
+            notes.append(
+                f"Could not create scratch dir under {preferred_root} ({exc}); "
+                f"falling back to {FALLBACK_SCRATCH_ROOT}."
+            )
+    else:
+        notes.append(
+            f"No macOS permission to access {preferred_root} "
+            "(enable Antigravity under System Settings -> Privacy & Security -> Files & Folders -> Documents); "
+            f"fell back to {FALLBACK_SCRATCH_ROOT}."
+        )
+
+    fb_day = FALLBACK_SCRATCH_ROOT / date_str
+    if dry_run:
+        target = pick_unique(fb_day) if fb_day.exists() else (fb_day / base_slug)
+        return target, notes
+    fb_day.mkdir(parents=True, exist_ok=True)
+    target = pick_unique(fb_day)
+    target.mkdir(parents=True, exist_ok=True)
+    return target.resolve(), notes
 
 
 TIER_MODELS = dict(DEFAULT_TIER_MODELS)
@@ -215,7 +296,7 @@ def resolve_model_and_effort(
     effort: str | None,
     is_new_thread: bool,
 ) -> tuple[str | None, str | None, list[str]]:
-    tiers, default_effort = load_user_config()
+    tiers, default_effort, _ = load_user_config()
     notes: list[str] = []
     model: str | None = None
 
@@ -255,16 +336,20 @@ def read_prompt(prompt_arg: str | None, prompt_file: str | None, allow_empty: bo
     raise RuntimeError("No prompt provided. Use --prompt, --prompt-file, or pipe prompt to stdin.")
 
 
-def resolve_thread_id(state: dict[str, Any], thread_ref: str | None, cwd: Path) -> str:
-    norm_cwd = str(cwd.resolve())
+def resolve_thread_id(state: dict[str, Any], thread_ref: str | None, cwd: Path | None) -> str:
     threads: dict[str, Any] = state.get("threads", {})
 
     if not thread_ref:
-        latest = state.get("workspace_latest", {}).get(norm_cwd)
-        if latest:
-            return latest
+        if cwd is not None:
+            norm_cwd = str(cwd.resolve())
+            latest = state.get("workspace_latest", {}).get(norm_cwd)
+            if latest:
+                return latest
+        fallback = state.get("scratch_latest") or state.get("global_latest")
+        if cwd is None and fallback:
+            return fallback
         raise RuntimeError(
-            f"No tracked Codex thread for workspace {norm_cwd}. "
+            f"No tracked Codex thread for workspace {cwd}. "
             "Pass --thread <thread_id_or_label> or run `threads --from-desktop`."
         )
 
@@ -1091,6 +1176,7 @@ def record_thread_state(
     result: dict[str, Any],
     prompt_preview: str,
     ephemeral: bool,
+    is_scratch: bool = False,
 ) -> None:
     if ephemeral:
         return
@@ -1102,9 +1188,11 @@ def record_thread_state(
     existing = threads.get(tid, {})
     now = now_iso()
 
+    scratch_flag = bool(is_scratch or existing.get("is_scratch"))
     entry = {
         "thread_id": tid,
         "cwd": result["cwd"],
+        "is_scratch": scratch_flag,
         "label": result.get("label") or existing.get("label"),
         "title": result.get("title") or existing.get("title"),
         "model": result.get("model") or existing.get("model"),
@@ -1121,6 +1209,9 @@ def record_thread_state(
     }
     threads[tid] = entry
     state["workspace_latest"][result["cwd"]] = tid
+    state["global_latest"] = tid
+    if scratch_flag:
+        state["scratch_latest"] = tid
     save_state(state)
 
 
@@ -1217,10 +1308,6 @@ def print_result(result: dict[str, Any], as_json: bool) -> None:
 
 def cmd_start(args: argparse.Namespace) -> int:
     codex_bin, codex_ver = find_codex_bin()
-    cwd = Path(args.cwd).expanduser().resolve()
-    if not cwd.is_dir():
-        raise RuntimeError(f"Working directory does not exist: {cwd}")
-
     prompt_text = read_prompt(args.prompt, args.prompt_file)
     assert prompt_text is not None
 
@@ -1230,6 +1317,15 @@ def cmd_start(args: argparse.Namespace) -> int:
         effort=args.effort,
         is_new_thread=True,
     )
+
+    is_scratch = bool(args.scratch or not args.cwd)
+    if is_scratch:
+        cwd, scratch_notes = allocate_scratch_dir(args.label, args.title, dry_run=args.dry_run)
+        notes.extend(scratch_notes)
+    else:
+        cwd = Path(args.cwd).expanduser().resolve()
+        if not cwd.is_dir():
+            raise RuntimeError(f"Working directory does not exist: {cwd}")
 
     backend = args.backend
     if args.worktree and backend == "app-server":
@@ -1261,6 +1357,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                         "ephemeral": args.ephemeral,
                         "images": args.image,
                         "add_dir": args.add_dir,
+                        "notes": notes,
                     },
                     indent=2,
                     ensure_ascii=False,
@@ -1291,7 +1388,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             last_msg_path=last_msg_path,
             jsonl_log_path=jsonl_log_path,
         )
-        record_thread_state(result, prompt_text.strip().replace("\n", " "), ephemeral=args.ephemeral)
+        record_thread_state(result, prompt_text.strip().replace("\n", " "), ephemeral=args.ephemeral, is_scratch=is_scratch)
         print_result(result, as_json=args.json_output)
         return rc
 
@@ -1355,7 +1452,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             "notes": notes,
         },
     )
-    record_thread_state(result, prompt_text.strip().replace("\n", " "), ephemeral=args.ephemeral)
+    record_thread_state(result, prompt_text.strip().replace("\n", " "), ephemeral=args.ephemeral, is_scratch=is_scratch)
     print_result(result, as_json=args.json_output)
     return rc
 
@@ -1367,8 +1464,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
     cwd = Path(args.cwd).expanduser().resolve() if args.cwd else None
     thread_id = None
     if not args.last:
-        probe_cwd = cwd or Path.cwd().resolve()
-        thread_id = resolve_thread_id(state, args.thread, probe_cwd)
+        thread_id = resolve_thread_id(state, args.thread, cwd)
 
     if cwd is None:
         tracked = state.get("threads", {}).get(thread_id or "")
@@ -1622,7 +1718,8 @@ def cmd_fork(args: argparse.Namespace) -> int:
             last_msg_path=last_msg_path,
             jsonl_log_path=jsonl_log_path,
         )
-        record_thread_state(result, prompt_text.strip().replace("\n", " "), ephemeral=args.ephemeral)
+        src_scratch = bool(state.get("threads", {}).get(source_tid, {}).get("is_scratch"))
+        record_thread_state(result, prompt_text.strip().replace("\n", " "), ephemeral=args.ephemeral, is_scratch=src_scratch)
         print_result(result, as_json=args.json_output)
         return rc
 
@@ -1676,7 +1773,7 @@ def cmd_fork(args: argparse.Namespace) -> int:
             "notes": notes,
         },
     )
-    record_thread_state(result, prompt_text.strip().replace("\n", " "), ephemeral=args.ephemeral)
+    record_thread_state(result, prompt_text.strip().replace("\n", " "), ephemeral=args.ephemeral, is_scratch=is_scratch)
     print_result(result, as_json=args.json_output)
     return rc
 
@@ -1911,7 +2008,8 @@ def cmd_threads(args: argparse.Namespace) -> int:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     codex_bin, codex_ver = find_codex_bin()
-    tiers, default_effort = load_user_config()
+    tiers, default_effort, scratch_root = load_user_config()
+    scratch_ok = check_scratch_root_accessible(scratch_root)
     login_proc = subprocess.run([codex_bin, "login", "status"], capture_output=True, text=True, timeout=5)
     daemon_proc = subprocess.run(
         [codex_bin, "app-server", "daemon", "version"],
@@ -1927,6 +2025,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "login_status": (login_proc.stdout or login_proc.stderr).strip(),
         "daemon_status": (daemon_proc.stdout or daemon_proc.stderr).strip(),
         "bridge_home": str(BRIDGE_HOME),
+        "desktop_scratch_root": str(scratch_root),
+        "desktop_scratch_accessible": scratch_ok,
         "user_config_exists": USER_CONFIG_FILE.exists(),
         "state_file_exists": STATE_FILE.exists(),
         "codex_state_db_exists": CODEX_STATE_DB.exists(),
@@ -1969,7 +2069,7 @@ def build_parser() -> argparse.ArgumentParser:
     # start
     sp_start = sub.add_parser("start", help="Start a new Codex thread")
     add_common_exec_flags(sp_start, default_tier="standard")
-    sp_start.set_defaults(cwd=".")
+    sp_start.add_argument("--scratch", action="store_true", help="Force projectless scratch dir under ~/Documents/Codex/YYYY-MM-DD/<slug> (default when --cwd is omitted)")
     sp_start.add_argument("--sandbox", "-s", choices=VALID_SANDBOXES, default="workspace-write", help="Sandbox mode (default: workspace-write)")
     sp_start.add_argument("--no-approve-for-me", action="store_true", help="Disable auto_review approval routing in workspace-write mode")
     sp_start.add_argument("--worktree", action="store_true", help="Run in a managed Git worktree (uses exec backend)")

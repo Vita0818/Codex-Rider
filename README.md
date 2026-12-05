@@ -4,7 +4,7 @@
 
 - **对人说人话（Gemini in Antigravity）**：负责日常沟通、澄清模糊想法、方案权衡、整理硬核任务单、以及把结果翻译成清晰的人话汇报。
 - **对 GPT 说机器语（Codex CLI on ChatGPT Pro）**：负责高强度重活——大仓库只读排查、代码编写与重构、测试调试循环、深度代码审查，并在同一条线程里持续微调。
-- **桌面端无缝联动**：默认通过官方 `codex app-server --listen stdio://` JSON-RPC 2.0 协议派单，原生以交互源（`source = vscode`）写入 `~/.codex`，会话直接出现在 ChatGPT 桌面端侧边栏并可实时输出执行进度；同时支持用 `threads --from-desktop` 直接接管桌面端里聊到一半的线程。
+- **桌面端 & iOS 远程控制无缝联动**：默认通过官方 `codex app-server --listen stdio://` JSON-RPC 2.0 协议派单，原生以交互源（`source = vscode`）写入 `~/.codex` 并自动用 `thread/name/set` 命名；**不传 `--cwd` 时默认按桌面端习惯在 `~/Documents/Codex/YYYY-MM-DD/<slug>` 下建立无项目自由对话**（iOS 远程控制不会将其归进文件夹），同时支持 `threads --from-desktop` 接管桌面端现有线程。
 - **一键开关**：打包为原生 Antigravity 插件，想切回纯 Gemini 时在插件页一键关闭即可，不污染全局配置与项目 Git 仓库。
 
 ## 目录结构
@@ -67,15 +67,15 @@ python3 ~/.gemini/config/plugins/codex-rider/skills/codex-bridge/scripts/codex_b
 ```bash
 BRIDGE="$HOME/.gemini/config/plugins/codex-rider/skills/codex-bridge/scripts/codex_bridge.py"
 
-# 1. 新建任务线程（默认 standard / max / workspace-write / 桌面端可见并自动命名）
+# 1. 无项目 / 自由对话联网调研（不传 --cwd，自动落在 ~/Documents/Codex/YYYY-MM-DD/<slug>）
+python3 "$BRIDGE" start --sandbox read-only --search --title "对标 Qwen4-35B-A3B 跑分" --label "qwen4-benchmark" --prompt "..."
+
+# 2. 指定项目仓库编码（默认 standard / max / workspace-write）
 python3 "$BRIDGE" start --cwd /path/to/repo --title "调整阅读页行宽与段距" --label "fix-spacing" <<'EOF'
 Goal: ...
 Constraints: ...
 Verification: ...
 EOF
-
-# 2. 只读联网调研或深挖代码库（绝不改文件）
-python3 "$BRIDGE" start --cwd /path/to/repo --sandbox read-only --search --title "对标 Qwen4-35B-A3B 跑分" --prompt "..."
 
 # 3. 同一线程继续微调
 python3 "$BRIDGE" resume --cwd /path/to/repo --prompt "行宽可以，段距稍微收紧一点"

@@ -32,7 +32,23 @@ Always pipe multi-line briefs over stdin (`<<'EOF'`) to avoid shell-escaping bug
 
 ### 1. Start a New Thread (`start`)
 
-**Code editing / fixing / testing (`workspace-write`, default):**
+**Projectless / free-chat web research or general Q&A (omit `--cwd`!):**
+
+Omitting `--cwd` automatically creates a projectless scratch folder under `~/Documents/Codex/YYYY-MM-DD/<slug>` (matching ChatGPT Desktop's native convention so iOS Remote Control does NOT wrap it in a folder):
+
+```bash
+python3 "$BRIDGE" start \
+  --tier easy \
+  --sandbox read-only \
+  --search \
+  --title "对标 Qwen4-35B-A3B 跑分" \
+  --label "qwen4-benchmark" <<'EOF'
+Goal:
+...
+EOF
+```
+
+**Code editing / fixing / testing in a specific repository (`workspace-write`, default):**
 
 ```bash
 python3 "$BRIDGE" start \
@@ -144,7 +160,7 @@ python3 "$BRIDGE" doctor
 ## Execution & Safety Rules
 
 1. **Long-running async calls**: Codex `max`/`ultra` turns frequently run 1–10+ minutes. Run `codex_bridge.py` with `WaitMsBeforeAsync: 10000` and `NotificationTimeoutSeconds: 300` (or `600` for large refactors). If it backgrounds, **stop calling tools and wait for reactive wakeup** — never poll in a loop.
-2. **Desktop visibility & naming**: By default, `codex_bridge.py` speaks the official `codex app-server --listen stdio://` JSON-RPC protocol, which natively persists sessions with `source = vscode` so they appear directly in **ChatGPT Desktop**, and streams live progress lines to stderr. **Always pass a crisp, human-readable `--title` (in the user's language, 4–14 chars)** on `start` / `fork` / `review` so `thread/name/set` gives the thread a clean sidebar title in ChatGPT Desktop. Add `--search` whenever the task needs live web search. Use `--backend exec` only if you need the legacy CLI fallback (automatically chosen for `--worktree`), and `--ephemeral` only for throwaway runs.
+2. **Desktop & iOS visibility, workspace & naming**: By default, `codex_bridge.py` speaks the official `codex app-server --listen stdio://` JSON-RPC protocol, which natively persists sessions with `source = vscode` so they appear directly in **ChatGPT Desktop** and **iOS Remote Control**, and streams live progress lines to stderr. **Omit `--cwd`** for projectless / web-research / standalone tasks so they live under `~/Documents/Codex/YYYY-MM-DD/<slug>` (showing as standalone chats on iOS instead of inside a folder); pass `--cwd /path/to/repo` only for real project/repo work. **Always pass a crisp, human-readable `--title` (in the user's language, 4–14 chars)** on `start` / `fork` / `review` so `thread/name/set` gives the thread a clean sidebar title. Add `--search` whenever the task needs live web search. Use `--backend exec` only for `--worktree` or legacy CLI fallback, and `--ephemeral` only for throwaway runs.
 3. **Avoid write-lock collisions**: Do not send a `resume` to a thread that the user is actively streaming in ChatGPT Desktop at the exact same moment.
 4. **Full traces**: Every run archives raw JSONL events and full final output under `~/.gemini/antigravity/codex-bridge/runs/`. Only read those files if the compact stdout summary lacks a detail you need.
 5. **Translate results**: After Codex finishes, inspect the summary (and optionally run a quick `git diff --stat` if unsure) and report back to the user in clear, concise human language.
