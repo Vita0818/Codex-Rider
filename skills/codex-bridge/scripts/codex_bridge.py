@@ -1773,7 +1773,8 @@ def cmd_fork(args: argparse.Namespace) -> int:
             "notes": notes,
         },
     )
-    record_thread_state(result, prompt_text.strip().replace("\n", " "), ephemeral=args.ephemeral, is_scratch=is_scratch)
+    src_scratch = bool(state.get("threads", {}).get(source_tid, {}).get("is_scratch"))
+    record_thread_state(result, prompt_text.strip().replace("\n", " "), ephemeral=args.ephemeral, is_scratch=src_scratch)
     print_result(result, as_json=args.json_output)
     return rc
 
