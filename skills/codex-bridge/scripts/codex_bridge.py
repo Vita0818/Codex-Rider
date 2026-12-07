@@ -36,7 +36,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-BRIDGE_VERSION = "0.3.0"
+BRIDGE_VERSION = "0.3.1"
 BRIDGE_HOME = Path.home() / ".gemini" / "antigravity" / "codex-bridge"
 STATE_FILE = BRIDGE_HOME / "state.json"
 USER_CONFIG_FILE = BRIDGE_HOME / "config.json"
@@ -50,10 +50,10 @@ DEFAULT_TIER_MODELS: dict[str, str | None] = {
     "luna": "gpt-6-luna",
     "standard": "gpt-6.2-sol",
     "sol": "gpt-6.2-sol",
-    "hard": "gpt-6.2-astra",
-    "astra": "gpt-6.2-astra",
+    "hard": "gpt-6.2-sol",
     "visual": "gpt-6.1-terra",
     "terra": "gpt-6.1-terra",
+    "astra": "gpt-6.2-astra",  # explicit opt-in only
     "config": None,
 }
 
@@ -2099,7 +2099,7 @@ def cmd_review(args: argparse.Namespace) -> int:
 
     prompt_text = read_prompt(args.prompt, args.prompt_file, allow_empty=True)
     model, effort, notes = resolve_model_and_effort(
-        tier=args.tier or "hard",
+        tier=args.tier or "standard",
         model_override=args.model,
         effort=args.effort,
         is_new_thread=True,
@@ -2495,7 +2495,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "user_config_exists": USER_CONFIG_FILE.exists(),
         "state_file_exists": STATE_FILE.exists(),
         "codex_state_db_exists": CODEX_STATE_DB.exists(),
-        "tiers": {k: v for k, v in tiers.items() if k in ("easy", "standard", "hard", "visual")},
+        "tiers": {
+            "easy/luna": tiers.get("easy"),
+            "standard/sol": tiers.get("standard"),
+            "visual/terra": tiers.get("visual"),
+            "astra (explicit only)": tiers.get("astra"),
+        },
         "default_effort": default_effort,
     }
     if args.json_output:
@@ -2564,7 +2569,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # review
     sp_rev = sub.add_parser("review", help="Run a non-interactive read-only Codex code review")
-    add_common_exec_flags(sp_rev, default_tier="hard")
+    add_common_exec_flags(sp_rev, default_tier="standard")
     sp_rev.set_defaults(cwd=".")
     sp_rev.add_argument("--uncommitted", action="store_true", help="Review uncommitted changes")
     sp_rev.add_argument("--base", default=None, help="Review changes against base branch")

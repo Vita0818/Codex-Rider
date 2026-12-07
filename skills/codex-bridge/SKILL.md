@@ -14,17 +14,20 @@ Use [codex_bridge.py](./scripts/codex_bridge.py) to dispatch work to local Codex
 BRIDGE="$HOME/.gemini/config/plugins/codex-rider/skills/codex-bridge/scripts/codex_bridge.py"
 ```
 
-## Model Tiers (Default Effort: `max`)
+## Model Tiers (All Default to Effort: `max` Unless Specified)
 
-Pick `--tier` by task difficulty (or override explicitly with `--model` / `--effort`):
+Pick `--tier` from **Sol / Terra / Luna** by task type. **Do NOT use `astra` unless the user explicitly asks for Astra.**
 
 | Tier | Model | Context | Default Effort | Use For |
 | :--- | :--- | :--- | :--- | :--- |
-| `easy` | `gpt-6-luna` | 272K | `max` | Small single-file edits, quick helper scripts, minor config tweaks |
-| `standard` *(default)* | `gpt-6.2-sol` | 500K | `max` | Everyday feature implementation, multi-file changes, large-repo reading |
-| `hard` | `gpt-6.2-astra` | 272K | `max` (`ultra` if stuck) | Hard debugging, architecture refactors, math/algorithm proofs, code reviews |
-| `visual` | `gpt-6.1-terra` | 500K | `max` | Screenshot-driven UI/layout diagnosis (`-i /path/to/img.png`) |
+| `easy` / `luna` | `gpt-6-luna` | 272K | `max` | Small single-file edits, quick helper scripts, minor config tweaks, lightweight checks |
+| `standard` / `sol` *(default)* | `gpt-6.2-sol` | 500K | `max` | Primary engine: feature work, multi-file edits, large-repo reading, complex debugging, architecture, code reviews |
+| `visual` / `terra` | `gpt-6.1-terra` | 500K | `max` | Screenshot-driven UI/layout diagnosis (`-i /path/to/img.png`) & visual/multimodal tasks |
+| `astra` *(explicit opt-in ONLY)* | `gpt-6.2-astra` | 272K | `max` | **ONLY** when the user explicitly requests Astra |
 | `config` | *(inherit `~/.codex/config.toml`)* | — | `config` | Follow user's Codex desktop defaults untouched |
+
+> **Sol subagent delegation**: When dispatching multi-step or complex tasks to `gpt-6.2-sol`, include in the brief:
+> `Subagent Policy: You may delegate self-contained routine/exploration subtasks to gpt-6-luna subagents and visual/UI subtasks to gpt-6.1-terra subagents. Do NOT use gpt-6.2-astra.`
 
 ## Core Commands
 
@@ -133,7 +136,7 @@ EOF
 
 ### 4. Non-Interactive Code Review (`review`)
 
-Defaults to `--tier hard` (`gpt-6.2-astra`, `max`) and `read-only` sandbox:
+Defaults to `--tier standard` (`gpt-6.2-sol`, `max`) and `read-only` sandbox:
 
 ```bash
 python3 "$BRIDGE" review --cwd /path/to/repo --uncommitted

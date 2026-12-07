@@ -23,14 +23,14 @@ Codex-Rider/
             └── codex_bridge.py             # 桥接脚本（自动选最新 CLI、管线程、省上下文）
 ```
 
-## 默认模型分档（推理强度默认 `max`）
+## 默认模型分档（全系默认 `max`，自动路由仅用 Sol / Terra / Luna）
 
 | 档位 (`--tier`) | 默认模型 | 上下文 | 默认推理 | 适用场景 |
 | :--- | :--- | :--- | :--- | :--- |
-| `easy` | `gpt-6-luna` | 272K | `max` | 单文件小改、轻量脚本、简单配置调整 |
-| `standard` *(默认)* | `gpt-6.2-sol` | 500K | `max` | 常规功能开发、多文件改动、大型仓库通读 |
-| `hard` | `gpt-6.2-astra` | 272K | `max` | 复杂排错、架构重构、严密推导、代码审查（可按需升 `ultra`） |
-| `visual` | `gpt-6.1-terra` | 500K | `max` | 带截图（`-i`）的 UI / 排版诊断 |
+| `easy` / `luna` | `gpt-6-luna` | 272K | `max` | 单文件小改、轻量脚本、简单排查与配置调整 |
+| `standard` / `sol` *(默认主力)* | `gpt-6.2-sol` | 500K | `max` | 常规及复杂开发、多文件改动、大型仓库通读、排错重构、Code Review（可将合适子任务外包给 `Terra` / `Luna` 子代理） |
+| `visual` / `terra` | `gpt-6.1-terra` | 500K | `max` | 带截图（`-i`）的 UI / 排版诊断与多模态任务 |
+| `astra` *(仅明确指定时使用)* | `gpt-6.2-astra` | 272K | `max` | **不会自动选用**，仅在用户明确要求 Astra 时通过 `--tier astra` 指定 |
 | `config` | 继承 `~/.codex/config.toml` | — | 继承 | 完全跟随你本机 Codex 默认设置 |
 
 > 如需自定义各档位映射，可在 `~/.gemini/antigravity/codex-bridge/config.json` 中覆盖（无需修改源码）：
@@ -41,8 +41,8 @@ Codex-Rider/
 >   "tiers": {
 >     "easy": "gpt-6-luna",
 >     "standard": "gpt-6.2-sol",
->     "hard": "gpt-6.2-astra",
->     "visual": "gpt-6.1-terra"
+>     "visual": "gpt-6.1-terra",
+>     "astra": "gpt-6.2-astra"
 >   }
 > }
 > ```
@@ -81,7 +81,7 @@ EOF
 # 3. 同一线程继续微调
 python3 "$BRIDGE" resume --cwd /path/to/repo --prompt "行宽可以，段距稍微收紧一点"
 
-# 4. 独立只读 Code Review（默认 hard / max）
+# 4. 独立只读 Code Review（默认 standard / gpt-6.2-sol / max）
 python3 "$BRIDGE" review --cwd /path/to/repo --uncommitted
 
 # 5. 实时查看共享守护进程上正在跑的线程 & 中途转向/刹停

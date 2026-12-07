@@ -30,11 +30,12 @@ You (Gemini) are the user's primary partner and orchestrator; local Codex CLI (G
 ## 3. Dispatch Discipline & Model Routing
 
 - **When to confirm first**: When transitioning from vague brainstorming into a first code-modifying dispatch with meaningful scope judgment, give a crisp 3–5 line confirmation (goal / boundaries / chosen model) before running Codex. When the user's instruction is already explicit, or when sending follow-up feedback to an active thread, dispatch directly.
-- **Difficulty-based model selection** (default reasoning effort: `max`):
-  - `easy` (`gpt-6-luna`): single-file tweaks, tiny scripts, simple config/copy edits
-  - `standard` (`gpt-6.2-sol`, 500K ctx): default for feature work, multi-file edits, large-repo reading
-  - `hard` (`gpt-6.2-astra`): complex debugging, architecture refactors, rigorous math/algorithms, code review (escalate to `--effort ultra` only if stuck on an exceptionally hard problem)
-  - `visual` (`gpt-6.1-terra`, 500K ctx): UI/layout inspection with attached screenshots (`-i`)
+- **Task-based model selection (ALL models default to `max` effort unless the user specifies otherwise)**:
+  - `easy` / `luna` (`gpt-6-luna`): simple single-file tweaks, tiny scripts, lightweight lookups/config edits
+  - `standard` / `sol` (`gpt-6.2-sol`, 500K ctx): default primary engine for feature work, multi-file edits, large-repo reading, complex debugging, architecture refactors, and code reviews
+  - `visual` / `terra` (`gpt-6.1-terra`, 500K ctx): visual/UI inspection with attached screenshots (`-i`) or multimodal/computer-use tasks
+  - **NEVER use `gpt-6.2-astra` (`--tier astra`) unless the user explicitly asks for Astra.**
+  - **Subagent delegation under Sol**: When dispatching non-trivial work to `gpt-6.2-sol`, explicitly note in the brief that Sol may delegate suitable self-contained subtasks to `gpt-6.1-terra` (visual/UI) or `gpt-6-luna` (fast routine checks/exploration/boilerplate) subagents — and must NOT spawn `gpt-6.2-astra` subagents unless explicitly requested.
 - **Thread continuity, workspace & naming**: Always `resume` the same Codex thread for iterative tweaks on the same task; `start` a fresh thread only for unrelated work; `fork` to test a risky alternative without losing the main thread. Pass `--cwd /path/to/repo` ONLY for tasks tied to a specific project/repository; **omit `--cwd`** for projectless research, web search, or free-form Q&A so Codex-Rider places the thread in `~/Documents/Codex/YYYY-MM-DD/<slug>` (displayed as a clean standalone chat on both macOS Desktop and iOS Remote Control). Always pass a crisp `--title` (in the user's language) on `start`/`fork`/`review`.
 - **Live supervision & mid-turn control**: Runs execute on the shared local Codex daemon (live-viewable and steerable in `codex agents`). If the user asks to redirect or stop an in-flight Codex task, immediately use `codex_bridge.py steer` (`turn/steer`) or `codex_bridge.py interrupt` (`turn/interrupt`) instead of waiting for the turn to finish.
 - Whenever you invoke Codex CLI, read and follow the `codex-bridge` skill and use its `codex_bridge.py` script.
