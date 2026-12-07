@@ -11,7 +11,10 @@ description: >-
 Use [codex_bridge.py](./scripts/codex_bridge.py) to dispatch work to local Codex CLI, track thread IDs per workspace, and collect compact summaries without polluting git repositories or burning Antigravity context.
 
 ```bash
-BRIDGE="$HOME/.gemini/config/plugins/codex-rider/skills/codex-bridge/scripts/codex_bridge.py"
+# Works across Claude Code / Claude Desktop and Antigravity
+BRIDGE="${CLAUDE_PLUGIN_ROOT:+$CLAUDE_PLUGIN_ROOT/skills/codex-bridge/scripts/codex_bridge.py}"
+[ -f "$BRIDGE" ] || BRIDGE="$HOME/.claude/skills/codex-rider/skills/codex-bridge/scripts/codex_bridge.py"
+[ -f "$BRIDGE" ] || BRIDGE="$HOME/.gemini/config/plugins/codex-rider/skills/codex-bridge/scripts/codex_bridge.py"
 ```
 
 ## Model Tiers (All Default to Effort: `max` Unless Specified)
@@ -183,7 +186,7 @@ python3 "$BRIDGE" doctor
 
 ## Execution & Safety Rules
 
-1. **Long-running async calls**: Codex `max`/`ultra` turns frequently run 1–10+ minutes. Run `codex_bridge.py` with `WaitMsBeforeAsync: 10000` and `NotificationTimeoutSeconds: 300` (or `600` for large refactors). If it backgrounds, **stop calling tools and wait for reactive wakeup** — never poll in a loop.
+1. **Long-running async calls**: Codex `max`/`ultra` turns frequently run 1–10+ minutes. In Antigravity, run `codex_bridge.py` with `WaitMsBeforeAsync: 10000` and `NotificationTimeoutSeconds: 300` (or `600` for large refactors) and wait for reactive wakeup — never poll in a loop. In Claude Code / Claude Desktop, run long commands in background (`run_in_background`) or with a generous timeout rather than polling rapidly.
 2. **Shared daemon, live supervision, workspace & naming**: By default (`--backend daemon`), `codex_bridge.py` connects over RFC 6455 WebSocket on `AF_UNIX` to the shared local `codex app-server --managed-daemon`, which:
    - Streams threads **LIVE in `codex agents`** (terminal TUI command center) and enables real-time **`steer`** / **`interrupt`** mid-turn from Antigravity;
    - Natively persists sessions with `source = vscode` so they appear in **ChatGPT Desktop** and **iOS Remote Control**, while streaming live progress lines to stderr;

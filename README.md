@@ -1,8 +1,8 @@
 # Codex-Rider
 
-一个面向 **Antigravity** 的本地插件，实现 **「Gemini 骑 GPT」** 协同工作流：
+一个面向 **Antigravity** 与 **Claude Desktop / Claude Code** 的双平台本地插件，实现 **「Gemini / Claude 骑 GPT」** 协同工作流：
 
-- **对人说人话（Gemini in Antigravity）**：负责日常沟通、澄清模糊想法、方案权衡、整理硬核任务单、以及把结果翻译成清晰的人话汇报。
+- **对人说人话（Gemini in Antigravity / Claude in Claude Desktop）**：负责日常沟通、澄清模糊想法、方案权衡、整理硬核任务单、以及把结果翻译成清晰的人话汇报。
 - **对 GPT 说机器语（Codex CLI on ChatGPT Pro）**：负责高强度重活——大仓库只读排查、代码编写与重构、测试调试循环、深度代码审查，并在同一条线程里持续微调。
 - **共享守护进程 + 实时监督与中途纠偏（v0.3+）**：默认直连本机共享 `codex app-server --managed-daemon`（RFC 6455 WebSocket over `AF_UNIX`），运行中的会话**实时出现在终端 `codex agents` 控制台**，随时可围观/接管；同时支持在 Antigravity 中直接用 `steer`（`turn/steer` 中途纠偏）和 `interrupt`（`turn/interrupt` 立刻刹停）实时干预，并用 `open`（`codex://threads/<id>`）直达桌面端。
 - **锁文件守卫 & 项目兄弟会话对齐命名**：`resume` 前自动检测 `~/.codex/thread-writer-locks/<id>.lock`；若原会话被 ChatGPT 桌面端锁定，直接报错（退出码 `42`）并询问用户退出桌面端或允许另开新会话，绝不擅自新开线程。在项目目录下新建会话时，可通过 `siblings` 或 `--codex-name`（省略 `--title` 自动启用）自动参考同项目兄弟会话的命名方式给新会话命名。
@@ -14,14 +14,20 @@
 ```text
 Codex-Rider/
 ├── plugin.json                             # Antigravity 插件清单
+├── .claude-plugin/
+│   ├── plugin.json                         # Claude Code / Claude Desktop 插件清单
+│   └── marketplace.json                    # Claude 插件市场索引（支持直接从 GitHub 安装）
+├── hooks/
+│   ├── hooks.json                          # Claude SessionStart 钩子（自动注入分工协议，Antigravity 不加载）
+│   └── session_start.py                    # 将 rules/AGENTS.md 动态适配后注入 Claude 会话
 ├── assets/logo.svg                         # 插件图标
 ├── rules/
-│   └── AGENTS.md                           # 常驻分工协议（插件开启时生效）
+│   └── AGENTS.md                           # 常驻分工协议（Antigravity 原生加载，Claude 由 SessionStart 注入）
 └── skills/
     └── codex-bridge/
         ├── SKILL.md                        # Codex CLI 操控手册（按需加载）
         └── scripts/
-            └── codex_bridge.py             # 桥接脚本（自动选最新 CLI、管线程、省上下文）
+            └── codex_bridge.py             # 桥接脚本（直连共享守护进程、管线程、锁守卫、兄弟命名）
 ```
 
 ## 默认模型分档（全系默认 `max`，自动路由仅用 Sol / Terra / Luna）
@@ -50,7 +56,9 @@ Codex-Rider/
 
 ## 安装与开发联动
 
-前提：本机已安装 Antigravity 与 Codex CLI（独立版、daemon 版或 ChatGPT 桌面端内置版均可），且已完成 `codex login`。
+前提：本机已安装 Codex CLI（独立版、daemon 版或 ChatGPT 桌面端内置版均可），且已完成 `codex login`。
+
+### Antigravity
 
 将仓库软链到 Antigravity 全局插件目录即可热加载：
 
@@ -58,10 +66,28 @@ Codex-Rider/
 ln -s /path/to/Codex-Rider ~/.gemini/config/plugins/codex-rider
 ```
 
+### Claude Desktop（Code 标签页） / Claude Code
+
+**方式 A：本地源码软链（推荐开发与双端同步，与 Antigravity 共用同一份源码，自动以 `codex-rider@skills-dir` 加载）**
+
+```bash
+ln -s /path/to/Codex-Rider ~/.claude/skills/codex-rider
+claude plugin list
+```
+
+**方式 B：从 GitHub 市场安装**
+
+```bash
+claude plugin marketplace add Vita0818/Codex-Rider
+claude plugin install codex-rider@codex-rider
+```
+
+> 随时可用 `claude plugin disable codex-rider@skills-dir` / `enable` 开关插件。注：依赖本机 Bash 与 `~/.codex` 共享守护进程的能力在 Claude 桌面端的 **Code (`</>`)** 模式与终端 `claude` 下完整生效。
+
 验证环境：
 
 ```bash
-python3 ~/.gemini/config/plugins/codex-rider/skills/codex-bridge/scripts/codex_bridge.py doctor
+python3 /path/to/Codex-Rider/skills/codex-bridge/scripts/codex_bridge.py doctor
 ```
 
 ## 常用桥接命令

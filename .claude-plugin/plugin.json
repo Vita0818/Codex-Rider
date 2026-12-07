@@ -1,0 +1,20 @@
+{
+  "name": "codex-rider",
+  "version": "0.3.3",
+  "description": "Ride local GPT (Codex CLI shared daemon) from Claude or Antigravity: speak naturally with the user while delegating heavy coding, debugging, research, and reviews to persistent, live-steerable Codex threads.",
+  "author": {
+    "name": "Vita0818",
+    "url": "https://github.com/Vita0818"
+  },
+  "homepage": "https://github.com/Vita0818/Codex-Rider",
+  "repository": "https://github.com/Vita0818/Codex-Rider",
+  "license": "MIT",
+  "keywords": [
+    "codex",
+    "gpt",
+    "orchestration",
+    "bridge",
+    "antigravity",
+    "claude-code"
+  ]
+}

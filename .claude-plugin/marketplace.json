@@ -1,0 +1,18 @@
+{
+  "name": "codex-rider",
+  "owner": {
+    "name": "Vita0818",
+    "url": "https://github.com/Vita0818"
+  },
+  "metadata": {
+    "description": "Codex-Rider dual-platform plugin for Claude Code / Claude Desktop and Antigravity."
+  },
+  "plugins": [
+    {
+      "name": "codex-rider",
+      "source": "./",
+      "description": "Delegate heavy coding, debugging, codebase research, and reviews to local Codex CLI (GPT) via shared daemon with live steering, writer-lock guard, and project sibling naming.",
+      "version": "0.3.3"
+    }
+  ]
+}

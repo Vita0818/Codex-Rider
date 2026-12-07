@@ -37,7 +37,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-BRIDGE_VERSION = "0.3.2"
+BRIDGE_VERSION = "0.3.3"
 EXIT_THREAD_LOCKED = 42
 BRIDGE_HOME = Path.home() / ".gemini" / "antigravity" / "codex-bridge"
 STATE_FILE = BRIDGE_HOME / "state.json"
