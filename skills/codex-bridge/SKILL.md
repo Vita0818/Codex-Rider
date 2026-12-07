@@ -171,6 +171,9 @@ python3 "$BRIDGE" threads --cwd /path/to/repo
 # Recent threads from ChatGPT Desktop (~/.codex/state_5.sqlite) for seamless takeover
 python3 "$BRIDGE" threads --from-desktop --limit 10
 
+# Inspect sibling session titles in a project before naming a new thread
+python3 "$BRIDGE" siblings --cwd /path/to/repo
+
 # Rename an existing Codex thread in ChatGPT Desktop sidebar
 python3 "$BRIDGE" rename --thread <thread_id_or_prefix> --title "新的简洁标题"
 
@@ -186,7 +189,10 @@ python3 "$BRIDGE" doctor
    - Natively persists sessions with `source = vscode` so they appear in **ChatGPT Desktop** and **iOS Remote Control**, while streaming live progress lines to stderr;
    - Automatically starts the daemon if needed and falls back to `--backend stdio` if unavailable.
    - **Omit `--cwd`** for projectless / web-research / standalone tasks so they live under `~/Documents/Codex/YYYY-MM-DD/<slug>` (showing as standalone chats on iOS instead of inside a folder); pass `--cwd /path/to/repo` only for real project/repo work.
-   - **Always pass a crisp, human-readable `--title` (in the user's language, 4–14 chars)** on `start` / `fork` / `review` so `thread/name/set` gives the thread a clean sidebar title. Add `--search` whenever the task needs live web search. Use `--backend exec` only for `--worktree` or legacy CLI fallback, and `--ephemeral` only for throwaway runs.
-3. **Avoid write-lock collisions**: Do not send a `resume` to a thread that the user is actively streaming in ChatGPT Desktop at the exact same moment.
+   - **Project sibling naming**: When starting a new thread inside a project (`--cwd /path/to/repo`), check sibling session names via `codex_bridge.py siblings --cwd /path/to/repo` and match their exact naming style (e.g., `v0.16.36`, `Lab6 报告`) — or pass `--codex-name` (automatically enabled when `--cwd` is set and `--title` is omitted) so Codex inspects the project's sibling titles alongside repo context and emits `CODEX_SESSION_TITLE: ...`, which `codex_bridge.py` automatically applies via `thread/name/set`. For projectless chats, always pass a crisp `--title` (in the user's language, 4–14 chars). Add `--search` whenever the task needs live web search. Use `--backend exec` only for `--worktree` or legacy CLI fallback, and `--ephemeral` only for throwaway runs.
+3. **Writer-lock guard (HARD RULE — exit code 42)**: Before resuming, `codex_bridge.py` probes `~/.codex/thread-writer-locks/<thread_id>.lock`. If another process (typically ChatGPT Desktop) holds the lock, `resume` aborts with `[THREAD_LOCKED]` (exit code `42`). **NEVER silently fall back to `start` to open a new thread!** Immediately ask the user whether to:
+   - manually quit ChatGPT Desktop (`Cmd+Q`) so the original thread can be resumed cleanly, OR
+   - explicitly allow opening a new thread / forking instead.
+   (Also never send concurrent messages to a thread actively streaming in ChatGPT Desktop.)
 4. **Full traces**: Every run archives raw JSONL events and full final output under `~/.gemini/antigravity/codex-bridge/runs/`. Only read those files if the compact stdout summary lacks a detail you need.
 5. **Translate results**: After Codex finishes, inspect the summary (and optionally run a quick `git diff --stat` if unsure) and report back to the user in clear, concise human language.

@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
+import fcntl
 import json
 import os
 import re
@@ -36,14 +37,18 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-BRIDGE_VERSION = "0.3.1"
+BRIDGE_VERSION = "0.3.2"
+EXIT_THREAD_LOCKED = 42
 BRIDGE_HOME = Path.home() / ".gemini" / "antigravity" / "codex-bridge"
 STATE_FILE = BRIDGE_HOME / "state.json"
 USER_CONFIG_FILE = BRIDGE_HOME / "config.json"
 RUNS_DIR = BRIDGE_HOME / "runs"
 FALLBACK_SCRATCH_ROOT = BRIDGE_HOME / "scratch"
 DESKTOP_SCRATCH_ROOT = Path.home() / "Documents" / "Codex"
-CODEX_STATE_DB = Path.home() / ".codex" / "state_5.sqlite"
+CODEX_HOME = Path.home() / ".codex"
+CODEX_STATE_DB = CODEX_HOME / "state_5.sqlite"
+CODEX_LOCK_DIR = CODEX_HOME / "thread-writer-locks"
+CODEX_GLOBAL_STATE = CODEX_HOME / ".codex-global-state.json"
 
 DEFAULT_TIER_MODELS: dict[str, str | None] = {
     "easy": "gpt-6-luna",
@@ -306,6 +311,192 @@ def is_git_repo(cwd: Path) -> bool:
         return proc.returncode == 0 and proc.stdout.strip() == "true"
     except Exception:
         return False
+
+
+def git_toplevel(cwd: Path) -> Path | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return Path(proc.stdout.strip()).resolve()
+    except Exception:
+        pass
+    return None
+
+
+def is_lock_file_held(lock_path: Path) -> bool:
+    """Non-destructively probe whether another process holds an exclusive flock on lock_path."""
+    if not lock_path.is_file():
+        return False
+    try:
+        with lock_path.open("r+b") as fp:
+            try:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+                return False
+            except BlockingIOError:
+                return True
+    except OSError:
+        # If we cannot open read-write, try read-only shared/exclusive probe fallback
+        try:
+            with lock_path.open("rb") as fp:
+                try:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+                    return False
+                except BlockingIOError:
+                    return True
+        except OSError:
+            return False
+
+
+def get_daemon_loaded_thread_ids(codex_bin: str) -> set[str]:
+    sock_path, _ = ensure_daemon_socket(codex_bin, auto_start=False)
+    if not sock_path:
+        return set()
+    try:
+        with DaemonWebSocketClient(sock_path) as client:
+            client.initialize()
+            data = client.request("thread/loaded/list", {}, timeout=5.0).get("data") or []
+            return {str(x) for x in data}
+    except Exception:
+        return set()
+
+
+def inspect_thread_lock(thread_id: str, codex_bin: str, backend: str) -> dict[str, Any]:
+    lock_path = CODEX_LOCK_DIR / f"{thread_id}.lock"
+    held = is_lock_file_held(lock_path)
+    if not held:
+        return {"locked": False, "lock_path": str(lock_path), "held_by": None}
+    if backend == "daemon":
+        loaded = get_daemon_loaded_thread_ids(codex_bin)
+        if thread_id in loaded:
+            return {"locked": True, "lock_path": str(lock_path), "held_by": "shared-daemon"}
+    return {"locked": True, "lock_path": str(lock_path), "held_by": "external"}
+
+
+def format_thread_locked_message(thread_id: str, lock_path: str, detail: str | None = None) -> str:
+    lines = [
+        f"[THREAD_LOCKED] Thread {thread_id} has an active writer lock held by another process (typically ChatGPT Desktop).",
+        f"Lock file : {lock_path}",
+    ]
+    if detail:
+        lines.append(f"Detail    : {detail}")
+    lines += [
+        "POLICY: Do NOT silently start a new thread.",
+        "Ask the user to choose:",
+        "  1) Manually quit ChatGPT Desktop (Cmd+Q) so the original thread can be resumed directly, OR",
+        "  2) Explicitly allow starting a new thread / forking instead.",
+    ]
+    return "\n".join(lines)
+
+
+def fetch_sibling_thread_names(
+    cwd: Path,
+    limit: int = 15,
+    exclude_thread_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch recent sibling thread titles from the same project/directory in ~/.codex/state_5.sqlite."""
+    if not CODEX_STATE_DB.exists():
+        return []
+    norm_cwd = str(cwd.resolve())
+    roots: set[str] = {norm_cwd}
+    top = git_toplevel(cwd)
+    if top is not None:
+        roots.add(str(top))
+
+    # Also check ChatGPT Desktop local-projects to include sibling roots belonging to the same project
+    if CODEX_GLOBAL_STATE.exists():
+        try:
+            gstate = json.loads(CODEX_GLOBAL_STATE.read_text(encoding="utf-8"))
+            lprojs = gstate.get("local-projects")
+            if isinstance(lprojs, dict):
+                for proj in lprojs.values():
+                    if not isinstance(proj, dict):
+                        continue
+                    rpaths = proj.get("rootPaths") or []
+                    norm_rpaths = [str(Path(r).expanduser().resolve()) for r in rpaths if isinstance(r, str)]
+                    if any(norm_cwd == rp or norm_cwd.startswith(rp + os.sep) for rp in norm_rpaths):
+                        roots.update(norm_rpaths)
+        except Exception:
+            pass
+
+    conn = sqlite3.connect(f"file:{CODEX_STATE_DB}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        clauses: list[str] = []
+        params: list[Any] = []
+        for r in sorted(roots):
+            clauses.append("(cwd = ? OR cwd LIKE ?)")
+            params.extend([r, r + os.sep + "%"])
+        where = [
+            "source NOT LIKE '{%'",
+            "archived = 0",
+            f"({' OR '.join(clauses)})",
+        ]
+        if exclude_thread_id:
+            where.append("id != ?")
+            params.append(exclude_thread_id)
+        params.append(limit)
+        sql = (
+            "SELECT id, COALESCE(NULLIF(TRIM(name), ''), '') AS name, "
+            "substr(title, 1, 60) AS fallback_title, cwd, "
+            "datetime(updated_at, 'unixepoch', 'localtime') AS updated "
+            f"FROM threads WHERE {' AND '.join(where)} ORDER BY updated_at DESC LIMIT ?"
+        )
+        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+    finally:
+        conn.close()
+
+    results: list[dict[str, Any]] = []
+    for r in rows:
+        display = (r["name"] or r["fallback_title"] or "").replace("\n", " ").strip()
+        if not display:
+            continue
+        results.append(
+            {
+                "id": r["id"],
+                "name": r["name"] or None,
+                "display_title": display,
+                "cwd": r["cwd"],
+                "updated": r["updated"],
+            }
+        )
+    return results
+
+
+def augment_prompt_with_sibling_naming(prompt_text: str, siblings: list[dict[str, Any]]) -> str:
+    named = [s["name"] for s in siblings if s.get("name")]
+    sample = (named or [s["display_title"] for s in siblings])[:12]
+    if not sample:
+        return prompt_text
+    sample_str = ", ".join(repr(x) for x in sample)
+    return (
+        prompt_text.rstrip()
+        + "\n\n[Session Naming Instruction]\n"
+        + f"Recent sibling sessions in this project are named: {sample_str}.\n"
+        + "Match this project's exact naming convention (e.g., version sequence, short lab/module tag, or concise style) "
+        + "for the current session, and output one final standalone line at the very end of your response in the exact format:\n"
+        + "CODEX_SESSION_TITLE: <concise matching title>"
+    )
+
+
+def extract_codex_session_title(message: str) -> tuple[str | None, str]:
+    """Extract and strip a trailing `CODEX_SESSION_TITLE: ...` line if Codex emitted one."""
+    if not message:
+        return None, message
+    lines = message.splitlines()
+    for idx in range(len(lines) - 1, max(-1, len(lines) - 6), -1):
+        m = re.match(r"^\s*(?:[-*]\s*)?`?CODEX_SESSION_TITLE`?\s*[:：]\s*(.+?)\s*$", lines[idx])
+        if m:
+            title = m.group(1).strip().strip("`\"'“”")
+            remaining = "\n".join(lines[:idx] + lines[idx + 1 :]).strip()
+            return (title[:80] if title else None), remaining
+    return None, message
 
 
 def git_status_short(cwd: Path) -> list[str]:
@@ -1080,6 +1271,7 @@ def run_app_server_action(
     review_target: dict[str, Any] | None,
     label: str | None,
     title: str | None,
+    codex_name: bool,
     notes: list[str],
     timeout: int | None,
     last_msg_path: Path,
@@ -1244,6 +1436,22 @@ def run_app_server_action(
                 if not ephemeral:
                     update_active_turn_marker(thread_id, None, cwd, label, thread_name)
 
+            # If Codex was asked to propose a sibling-consistent session title, apply it via thread/name/set!
+            if codex_name and not ephemeral:
+                extracted_title, cleaned_msg = extract_codex_session_title(turn_result.get("last_message") or "")
+                if extracted_title:
+                    turn_result["last_message"] = cleaned_msg
+                    thread_name = extracted_title
+                    try:
+                        client.request(
+                            "thread/name/set",
+                            {"threadId": thread_id, "name": extracted_title},
+                            timeout=15.0,
+                        )
+                        progress(f"named thread (from Codex sibling style): {extracted_title}")
+                    except Exception as name_exc:
+                        notes.append(f"post-turn thread/name/set skipped: {name_exc}")
+
             stderr_tail = client.stderr_lines[-12:]
             progress(f"turn finished: status={turn_result.get('turn_status')} ({round(time.monotonic() - t0, 1)}s)")
 
@@ -1251,8 +1459,19 @@ def run_app_server_action(
         returncode = 124
         exc_errors.append(str(exc))
     except Exception as exc:
-        returncode = 1
-        exc_errors.append(str(exc))
+        err_str = str(exc)
+        if action == "resume" and any(k in err_str.lower() for k in ("writer lock", "thread-writer-locks", "locked by", "lock file")):
+            returncode = EXIT_THREAD_LOCKED
+            exc_errors.append(
+                format_thread_locked_message(
+                    thread_id or "(unknown)",
+                    str(CODEX_LOCK_DIR / f"{thread_id}.lock"),
+                    detail=err_str,
+                )
+            )
+        else:
+            returncode = 1
+            exc_errors.append(err_str)
 
     duration = round(time.monotonic() - t0, 2)
     last_message = turn_result.get("last_message") or ""
@@ -1651,6 +1870,19 @@ def cmd_start(args: argparse.Namespace) -> int:
     if args.search:
         extra_configs.append('web_search="live"')
 
+    # Project sibling naming: when working inside a real project (`not is_scratch`) and either
+    # `--codex-name` was requested OR `--title` was omitted, inspect sibling session titles so
+    # Codex names the session matching the project's exact convention.
+    use_codex_name = bool(args.codex_name or (not is_scratch and not args.title))
+    sibling_samples: list[dict[str, Any]] = []
+    if use_codex_name and not is_scratch:
+        sibling_samples = fetch_sibling_thread_names(cwd, limit=15)
+        if sibling_samples:
+            prompt_text = augment_prompt_with_sibling_naming(prompt_text, sibling_samples)
+            notes.append(f"Injected {len(sibling_samples)} project sibling session names for consistent naming.")
+        else:
+            use_codex_name = False
+
     if backend in ("daemon", "stdio"):
         if args.dry_run:
             print(
@@ -1663,6 +1895,8 @@ def cmd_start(args: argparse.Namespace) -> int:
                         "effort": effort,
                         "sandbox": args.sandbox,
                         "title": args.title or args.label,
+                        "codex_name": use_codex_name,
+                        "sibling_names_sample": [s["display_title"] for s in sibling_samples[:8]],
                         "search": args.search,
                         "ephemeral": args.ephemeral,
                         "images": args.image,
@@ -1694,6 +1928,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             review_target=None,
             label=args.label,
             title=args.title,
+            codex_name=use_codex_name,
             notes=notes,
             timeout=args.timeout,
             last_msg_path=last_msg_path,
@@ -1830,9 +2065,35 @@ def cmd_resume(args: argparse.Namespace) -> int:
     if args.search:
         extra_configs.append('web_search="live"')
 
+    # Preflight writer-lock guard: if another process (e.g. ChatGPT Desktop) holds the flock,
+    # STOP immediately with EXIT_THREAD_LOCKED (42) so the agent NEVER silently opens a new thread!
+    if thread_id and not args.dry_run:
+        lock_info = inspect_thread_lock(thread_id, codex_bin, backend)
+        if lock_info["held_by"] == "external":
+            msg = format_thread_locked_message(thread_id, lock_info["lock_path"])
+            if args.json_output:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "error_code": "THREAD_LOCKED",
+                            "exit_code": EXIT_THREAD_LOCKED,
+                            "thread_id": thread_id,
+                            "lock_path": lock_info["lock_path"],
+                            "message": msg,
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print(msg, file=sys.stderr)
+            return EXIT_THREAD_LOCKED
+
     if backend in ("daemon", "stdio"):
         assert thread_id is not None
         if args.dry_run:
+            lock_info = inspect_thread_lock(thread_id, codex_bin, backend)
             print(
                 json.dumps(
                     {
@@ -1845,6 +2106,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
                         "sandbox": args.sandbox,
                         "title": args.title,
                         "search": args.search,
+                        "lock_check": lock_info,
                     },
                     indent=2,
                     ensure_ascii=False,
@@ -1871,6 +2133,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
             review_target=None,
             label=args.label or tracked_meta.get("label"),
             title=args.title,
+            codex_name=False,
             notes=notes,
             timeout=args.timeout,
             last_msg_path=last_msg_path,
@@ -1988,6 +2251,16 @@ def cmd_fork(args: argparse.Namespace) -> int:
     if args.search:
         extra_configs.append('web_search="live"')
 
+    use_codex_name = bool(args.codex_name or (not src_scratch and not args.title))
+    sibling_samples: list[dict[str, Any]] = []
+    if use_codex_name and not src_scratch:
+        sibling_samples = fetch_sibling_thread_names(cwd, limit=15)
+        if sibling_samples:
+            prompt_text = augment_prompt_with_sibling_naming(prompt_text, sibling_samples)
+            notes.append(f"Injected {len(sibling_samples)} project sibling session names for consistent naming.")
+        else:
+            use_codex_name = False
+
     if backend in ("daemon", "stdio"):
         if args.dry_run:
             print(
@@ -2001,6 +2274,7 @@ def cmd_fork(args: argparse.Namespace) -> int:
                         "effort": effort,
                         "sandbox": args.sandbox,
                         "title": args.title or args.label,
+                        "codex_name": use_codex_name,
                     },
                     indent=2,
                     ensure_ascii=False,
@@ -2027,6 +2301,7 @@ def cmd_fork(args: argparse.Namespace) -> int:
             review_target=None,
             label=args.label,
             title=args.title,
+            codex_name=use_codex_name,
             notes=notes,
             timeout=args.timeout,
             last_msg_path=last_msg_path,
@@ -2163,6 +2438,7 @@ def cmd_review(args: argparse.Namespace) -> int:
             review_target=target,
             label=args.label or "review",
             title=args.title or args.label or f"Code Review ({cwd.name})",
+            codex_name=False,
             notes=notes,
             timeout=args.timeout,
             last_msg_path=last_msg_path,
@@ -2395,6 +2671,21 @@ def cmd_rename(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_siblings(args: argparse.Namespace) -> int:
+    cwd = Path(args.cwd).expanduser().resolve()
+    items = fetch_sibling_thread_names(cwd, limit=args.limit)
+    if args.json_output:
+        print(json.dumps(items, indent=2, ensure_ascii=False))
+        return 0
+    if not items:
+        print(f"No sibling sessions found for project {cwd}.")
+        return 0
+    print(f"=== Sibling Sessions in Project {cwd} ({len(items)}) ===")
+    for it in items:
+        print(f"- {it['display_title']}  ({it['id'][:8]} | {it['updated']})")
+    return 0
+
+
 def cmd_threads(args: argparse.Namespace) -> int:
     if args.from_desktop:
         if not CODEX_STATE_DB.exists():
@@ -2430,7 +2721,8 @@ def cmd_threads(args: argparse.Namespace) -> int:
         for r in rows:
             title = (r.get("display_title") or "(untitled)").replace("\n", " ")[:70]
             orig = f"/{r['originator']}" if r.get("originator") else ""
-            print(f"- {r['id']} | {r['updated']} | [{r['source']}{orig}] {title}")
+            lock_tag = " [LOCKED]" if is_lock_file_held(CODEX_LOCK_DIR / f"{r['id']}.lock") else ""
+            print(f"- {r['id']} | {r['updated']} | [{r['source']}{orig}]{lock_tag} {title}")
             print(f"    cwd: {r['cwd']}")
         return 0
 
@@ -2540,6 +2832,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_start = sub.add_parser("start", help="Start a new Codex thread")
     add_common_exec_flags(sp_start, default_tier="standard")
     sp_start.add_argument("--scratch", action="store_true", help="Force projectless scratch dir under ~/Documents/Codex/YYYY-MM-DD/<slug>")
+    sp_start.add_argument("--codex-name", action="store_true", help="Pass project sibling session names to Codex and let Codex name this session consistently (auto-enabled in projects when --title is omitted)")
     sp_start.add_argument("--sandbox", "-s", choices=VALID_SANDBOXES, default="workspace-write", help="Sandbox mode (default: workspace-write)")
     sp_start.add_argument("--no-approve-for-me", action="store_true", help="Disable auto_review approval routing in workspace-write mode")
     sp_start.add_argument("--worktree", action="store_true", help="Run in a managed Git worktree (uses exec backend)")
@@ -2562,6 +2855,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_fork = sub.add_parser("fork", help="Fork an existing Codex thread into a new branch")
     add_common_exec_flags(sp_fork, default_tier=None)
     sp_fork.add_argument("--thread", "-t", default=None, help="Source thread UUID, prefix, or label")
+    sp_fork.add_argument("--codex-name", action="store_true", help="Pass project sibling session names to Codex for consistent naming (auto-enabled in projects when --title is omitted)")
     sp_fork.add_argument("--sandbox", "-s", choices=VALID_SANDBOXES, default=None, help="Optional sandbox override")
     sp_fork.add_argument("--no-approve-for-me", action="store_true", help="Disable auto_review approval routing")
     sp_fork.add_argument("--worktree", action="store_true", help="Run forked thread in a managed Git worktree (uses exec backend)")
@@ -2610,6 +2904,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ren.add_argument("--cwd", default=None, help="Workspace directory if resolving latest thread")
     sp_ren.add_argument("--title", required=True, help="New human-readable title")
     sp_ren.set_defaults(func=cmd_rename)
+
+    # siblings
+    sp_sib = sub.add_parser("siblings", help="List recent sibling session titles in the same project to match naming style")
+    sp_sib.add_argument("--cwd", required=True, help="Project directory")
+    sp_sib.add_argument("--limit", type=int, default=15, help="Max sibling threads to list")
+    sp_sib.add_argument("--json-output", action="store_true", help="Output JSON")
+    sp_sib.set_defaults(func=cmd_siblings)
 
     # threads
     sp_th = sub.add_parser("threads", help="List tracked or ChatGPT Desktop Codex threads")
