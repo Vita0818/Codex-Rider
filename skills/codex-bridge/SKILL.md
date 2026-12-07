@@ -141,7 +141,25 @@ python3 "$BRIDGE" review --cwd /path/to/repo --base main
 python3 "$BRIDGE" review --cwd /path/to/repo --commit <sha>
 ```
 
-### 5. Inspect Tracked or ChatGPT Desktop Threads (`threads` / `doctor`)
+### 5. Live Mid-Turn Control & Supervision (`steer` / `interrupt` / `active` / `open`)
+
+Because `codex_bridge.py` runs on the shared local Codex daemon by default, the user can watch or take over any active run live in `codex agents`, and Gemini can intervene mid-turn without waiting for completion:
+
+```bash
+# List threads currently loaded / running on the shared daemon
+python3 "$BRIDGE" active
+
+# Redirect an actively running turn mid-flight (non-destructive `turn/steer`)
+python3 "$BRIDGE" steer --thread <thread_id_or_prefix> --message "不要修改 CSS 字号，只调段落间距"
+
+# Stop a runaway turn immediately (`turn/interrupt`)
+python3 "$BRIDGE" interrupt --thread <thread_id_or_prefix>
+
+# Open a thread directly in ChatGPT Desktop (`codex://threads/<id>`)
+python3 "$BRIDGE" open --thread <thread_id_or_prefix>
+```
+
+### 6. Inspect Tracked or ChatGPT Desktop Threads (`threads` / `rename` / `doctor`)
 
 ```bash
 # Threads started through this bridge
@@ -160,7 +178,12 @@ python3 "$BRIDGE" doctor
 ## Execution & Safety Rules
 
 1. **Long-running async calls**: Codex `max`/`ultra` turns frequently run 1–10+ minutes. Run `codex_bridge.py` with `WaitMsBeforeAsync: 10000` and `NotificationTimeoutSeconds: 300` (or `600` for large refactors). If it backgrounds, **stop calling tools and wait for reactive wakeup** — never poll in a loop.
-2. **Desktop & iOS visibility, workspace & naming**: By default, `codex_bridge.py` speaks the official `codex app-server --listen stdio://` JSON-RPC protocol, which natively persists sessions with `source = vscode` so they appear directly in **ChatGPT Desktop** and **iOS Remote Control**, and streams live progress lines to stderr. **Omit `--cwd`** for projectless / web-research / standalone tasks so they live under `~/Documents/Codex/YYYY-MM-DD/<slug>` (showing as standalone chats on iOS instead of inside a folder); pass `--cwd /path/to/repo` only for real project/repo work. **Always pass a crisp, human-readable `--title` (in the user's language, 4–14 chars)** on `start` / `fork` / `review` so `thread/name/set` gives the thread a clean sidebar title. Add `--search` whenever the task needs live web search. Use `--backend exec` only for `--worktree` or legacy CLI fallback, and `--ephemeral` only for throwaway runs.
+2. **Shared daemon, live supervision, workspace & naming**: By default (`--backend daemon`), `codex_bridge.py` connects over RFC 6455 WebSocket on `AF_UNIX` to the shared local `codex app-server --managed-daemon`, which:
+   - Streams threads **LIVE in `codex agents`** (terminal TUI command center) and enables real-time **`steer`** / **`interrupt`** mid-turn from Antigravity;
+   - Natively persists sessions with `source = vscode` so they appear in **ChatGPT Desktop** and **iOS Remote Control**, while streaming live progress lines to stderr;
+   - Automatically starts the daemon if needed and falls back to `--backend stdio` if unavailable.
+   - **Omit `--cwd`** for projectless / web-research / standalone tasks so they live under `~/Documents/Codex/YYYY-MM-DD/<slug>` (showing as standalone chats on iOS instead of inside a folder); pass `--cwd /path/to/repo` only for real project/repo work.
+   - **Always pass a crisp, human-readable `--title` (in the user's language, 4–14 chars)** on `start` / `fork` / `review` so `thread/name/set` gives the thread a clean sidebar title. Add `--search` whenever the task needs live web search. Use `--backend exec` only for `--worktree` or legacy CLI fallback, and `--ephemeral` only for throwaway runs.
 3. **Avoid write-lock collisions**: Do not send a `resume` to a thread that the user is actively streaming in ChatGPT Desktop at the exact same moment.
 4. **Full traces**: Every run archives raw JSONL events and full final output under `~/.gemini/antigravity/codex-bridge/runs/`. Only read those files if the compact stdout summary lacks a detail you need.
 5. **Translate results**: After Codex finishes, inspect the summary (and optionally run a quick `git diff --stat` if unsure) and report back to the user in clear, concise human language.

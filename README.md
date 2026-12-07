@@ -4,7 +4,8 @@
 
 - **对人说人话（Gemini in Antigravity）**：负责日常沟通、澄清模糊想法、方案权衡、整理硬核任务单、以及把结果翻译成清晰的人话汇报。
 - **对 GPT 说机器语（Codex CLI on ChatGPT Pro）**：负责高强度重活——大仓库只读排查、代码编写与重构、测试调试循环、深度代码审查，并在同一条线程里持续微调。
-- **桌面端 & iOS 远程控制无缝联动**：默认通过官方 `codex app-server --listen stdio://` JSON-RPC 2.0 协议派单，原生以交互源（`source = vscode`）写入 `~/.codex` 并自动用 `thread/name/set` 命名；**不传 `--cwd` 时默认按桌面端习惯在 `~/Documents/Codex/YYYY-MM-DD/<slug>` 下建立无项目自由对话**（iOS 远程控制不会将其归进文件夹），同时支持 `threads --from-desktop` 接管桌面端现有线程。
+- **共享守护进程 + 实时监督与中途纠偏（v0.3.0）**：默认直连本机共享 `codex app-server --managed-daemon`（RFC 6455 WebSocket over `AF_UNIX`），运行中的会话**实时出现在终端 `codex agents` 控制台**，随时可围观/接管；同时支持在 Antigravity 中直接用 `steer`（`turn/steer` 中途纠偏）和 `interrupt`（`turn/interrupt` 立刻刹停）实时干预，并用 `open`（`codex://threads/<id>`）直达桌面端。
+- **桌面端 & iOS 远程控制无缝联动**：原生以交互源（`source = vscode`）写入 `~/.codex` 并自动用 `thread/name/set` 命名；**不传 `--cwd` 时默认按桌面端习惯在 `~/Documents/Codex/YYYY-MM-DD/<slug>` 下建立无项目自由对话**（iOS 远程控制不会将其归进文件夹），同时支持 `threads --from-desktop` 接管桌面端现有线程。
 - **一键开关**：打包为原生 Antigravity 插件，想切回纯 Gemini 时在插件页一键关闭即可，不污染全局配置与项目 Git 仓库。
 
 ## 目录结构
@@ -83,10 +84,16 @@ python3 "$BRIDGE" resume --cwd /path/to/repo --prompt "行宽可以，段距稍�
 # 4. 独立只读 Code Review（默认 hard / max）
 python3 "$BRIDGE" review --cwd /path/to/repo --uncommitted
 
-# 5. 重命名已有线程在 ChatGPT 桌面端的侧边栏标题
+# 5. 实时查看共享守护进程上正在跑的线程 & 中途转向/刹停
+python3 "$BRIDGE" active
+python3 "$BRIDGE" steer --thread <thread_id_or_prefix> --message "方向微调：不要改字号，只收紧段距"
+python3 "$BRIDGE" interrupt --thread <thread_id_or_prefix>
+python3 "$BRIDGE" open --thread <thread_id_or_prefix>
+
+# 6. 重命名已有线程的侧边栏标题
 python3 "$BRIDGE" rename --thread <thread_id_or_prefix> --title "新的简洁标题"
 
-# 6. 查看桥接线程或 ChatGPT 桌面端现有线程
+# 7. 查看桥接线程或 ChatGPT 桌面端现有线程
 python3 "$BRIDGE" threads
 python3 "$BRIDGE" threads --from-desktop --limit 10
 ```

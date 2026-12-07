@@ -2,35 +2,41 @@
 """
 codex_bridge.py - Clean CLI bridge for Gemini (Antigravity) to orchestrate GPT (Codex CLI).
 
-Features:
-- Default backend uses the official `codex app-server --listen stdio://` JSON-RPC 2.0 protocol,
-  creating native interactive (`source = vscode`) threads that appear in ChatGPT Desktop!
-- Optional `--backend exec` fallback (also used automatically for `--worktree`).
-- Auto-selects the newest installed Codex CLI binary.
-- Difficulty-to-model routing presets (easy/standard/hard/visual), default reasoning effort = max.
+v0.3.0 Architecture:
+- Default backend (`daemon`) connects over RFC 6455 WebSocket on AF_UNIX to the official shared
+  local `codex app-server --managed-daemon` (`codex app-server daemon version` -> `socketPath`).
+  * Native `source = vscode` threads visible in `codex agents` (LIVE!), ChatGPT Desktop, and iOS.
+  * True mid-turn supervision and control: `steer` (`turn/steer`), `interrupt` (`turn/interrupt`),
+    `active` (`thread/loaded/list` + `thread/read`), and `open` (`codex://threads/<id>`).
+  * Automatically starts the daemon if needed, and falls back gracefully to `stdio` app-server.
+- Projectless default: omitting `--cwd` creates `~/Documents/Codex/YYYY-MM-DD/<slug>` (matching
+  ChatGPT Desktop so iOS Remote Control shows standalone chats, not inside a folder).
+- Difficulty-to-model presets (`easy`/`standard`/`hard`/`visual`), default effort = `max`.
 - Streams concise live progress lines to stderr while archiving full JSONL traces on disk.
-- Tracks thread_id per workspace under ~/.gemini/antigravity/codex-bridge/ (never pollutes git repos).
-- Supports bidirectional handoff with ChatGPT Desktop via `threads --from-desktop`.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import json
 import os
 import re
 import select
 import shutil
+import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
 import time
+import tomllib
 from pathlib import Path
 from typing import Any
 
-BRIDGE_VERSION = "0.2.2"
+BRIDGE_VERSION = "0.3.0"
 BRIDGE_HOME = Path.home() / ".gemini" / "antigravity" / "codex-bridge"
 STATE_FILE = BRIDGE_HOME / "state.json"
 USER_CONFIG_FILE = BRIDGE_HOME / "config.json"
@@ -56,7 +62,7 @@ MODELS_MAX_EFFORT_CAP = {"gpt-6-luna", "gpt-5.6-luna"}
 
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "config")
 VALID_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
-VALID_BACKENDS = ("app-server", "exec")
+VALID_BACKENDS = ("daemon", "stdio", "exec")
 
 
 def load_user_config() -> tuple[dict[str, str | None], str, Path]:
@@ -78,6 +84,23 @@ def load_user_config() -> tuple[dict[str, str | None], str, Path]:
         except Exception:
             pass
     return tiers, default_effort, scratch_root
+
+
+TIER_MODELS = dict(DEFAULT_TIER_MODELS)
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def ensure_dirs() -> None:
+    BRIDGE_HOME.mkdir(parents=True, exist_ok=True)
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def progress(msg: str) -> None:
+    ts = dt.datetime.now().strftime("%H:%M:%S")
+    print(f"[codex-rider {ts}] {msg}", file=sys.stderr, flush=True)
 
 
 def slugify_scratch_name(label: str | None, title: str | None) -> str:
@@ -156,25 +179,7 @@ def allocate_scratch_dir(
     return target.resolve(), notes
 
 
-TIER_MODELS = dict(DEFAULT_TIER_MODELS)
-
-
-def now_iso() -> str:
-    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
-
-
-def ensure_dirs() -> None:
-    BRIDGE_HOME.mkdir(parents=True, exist_ok=True)
-    RUNS_DIR.mkdir(parents=True, exist_ok=True)
-
-
-def progress(msg: str) -> None:
-    ts = dt.datetime.now().strftime("%H:%M:%S")
-    print(f"[codex-rider {ts}] {msg}", file=sys.stderr, flush=True)
-
-
 def parse_semver(version_text: str) -> tuple[int, int, int, int]:
-    """Return (major, minor, patch, is_stable) for sorting."""
     m = re.search(r"(\d+)\.(\d+)\.(\d+)(-alpha|-beta|-rc)?", version_text)
     if not m:
         return (0, 0, 0, 0)
@@ -186,12 +191,7 @@ def probe_codex_version(path: str) -> tuple[str, tuple[int, int, int, int]] | No
     if not path or not os.path.isfile(path) or not os.access(path, os.X_OK):
         return None
     try:
-        proc = subprocess.run(
-            [path, "--version"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
+        proc = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=5)
         out = (proc.stdout or proc.stderr or "").strip()
         if proc.returncode == 0 and out:
             return out, parse_semver(out)
@@ -201,7 +201,6 @@ def probe_codex_version(path: str) -> tuple[str, tuple[int, int, int, int]] | No
 
 
 def find_codex_bin() -> tuple[str, str]:
-    """Select the newest working Codex CLI binary."""
     env_bin = os.environ.get("CODEX_BIN")
     if env_bin:
         probed = probe_codex_version(env_bin)
@@ -236,6 +235,64 @@ def find_codex_bin() -> tuple[str, str]:
     found.sort(reverse=True)
     _, _, best_path, best_ver = found[0]
     return best_path, best_ver
+
+
+def query_daemon_info(codex_bin: str) -> dict[str, Any] | None:
+    try:
+        proc = subprocess.run(
+            [codex_bin, "app-server", "daemon", "version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0 and proc.stdout.strip().startswith("{"):
+            return json.loads(proc.stdout.strip())
+    except Exception:
+        pass
+    return None
+
+
+def ensure_daemon_socket(codex_bin: str, auto_start: bool = True) -> tuple[str | None, dict[str, Any] | None]:
+    info = query_daemon_info(codex_bin)
+    if info and info.get("status") == "running" and info.get("socketPath") and os.path.exists(info["socketPath"]):
+        return info["socketPath"], info
+    if not auto_start:
+        return None, info
+    try:
+        subprocess.run([codex_bin, "app-server", "daemon", "start"], capture_output=True, text=True, timeout=15)
+        info = query_daemon_info(codex_bin)
+        if info and info.get("status") == "running" and info.get("socketPath") and os.path.exists(info["socketPath"]):
+            return info["socketPath"], info
+    except Exception:
+        pass
+    return None, info
+
+
+def deep_merge(dst: dict[str, Any], src: dict[str, Any]) -> dict[str, Any]:
+    for k, v in src.items():
+        if isinstance(v, dict) and isinstance(dst.get(k), dict):
+            deep_merge(dst[k], v)
+        else:
+            dst[k] = v
+    return dst
+
+
+def parse_config_overrides_to_dict(items: list[str]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for item in items:
+        if "=" not in item:
+            continue
+        key, raw_val = item.split("=", 1)
+        key = key.strip()
+        raw_val = raw_val.strip()
+        try:
+            parsed = tomllib.loads(f"{key} = {raw_val}")
+            deep_merge(out, parsed)
+        except Exception:
+            # Fallback: treat raw value as literal string
+            parsed = tomllib.loads(f"{key} = {json.dumps(raw_val)}")
+            deep_merge(out, parsed)
+    return out
 
 
 def is_git_repo(cwd: Path) -> bool:
@@ -290,6 +347,25 @@ def save_state(state: dict[str, Any]) -> None:
     tmp.replace(STATE_FILE)
 
 
+def update_active_turn_marker(thread_id: str, turn_id: str | None, cwd: Path, label: str | None, title: str | None) -> None:
+    state = load_state()
+    entry = state["threads"].get(thread_id, {"thread_id": thread_id, "cwd": str(cwd.resolve())})
+    if turn_id:
+        entry["active_turn_id"] = turn_id
+        entry["active_since"] = now_iso()
+    else:
+        entry.pop("active_turn_id", None)
+        entry.pop("active_since", None)
+    if label:
+        entry.setdefault("label", label)
+    if title:
+        entry["title"] = title
+    entry["updated_at"] = now_iso()
+    state["threads"][thread_id] = entry
+    state["global_latest"] = thread_id
+    save_state(state)
+
+
 def resolve_model_and_effort(
     tier: str | None,
     model_override: str | None,
@@ -340,6 +416,16 @@ def resolve_thread_id(state: dict[str, Any], thread_ref: str | None, cwd: Path |
     threads: dict[str, Any] = state.get("threads", {})
 
     if not thread_ref:
+        # Prefer an actively running thread if no cwd was specified
+        if cwd is None:
+            active_entries = [
+                (meta.get("active_since", ""), tid)
+                for tid, meta in threads.items()
+                if meta.get("active_turn_id")
+            ]
+            if active_entries:
+                active_entries.sort(reverse=True)
+                return active_entries[0][1]
         if cwd is not None:
             norm_cwd = str(cwd.resolve())
             latest = state.get("workspace_latest", {}).get(norm_cwd)
@@ -369,7 +455,6 @@ def resolve_thread_id(state: dict[str, Any], thread_ref: str | None, cwd: Path |
         label_matches.sort(reverse=True)
         return label_matches[0][1]
 
-    # Also try short-prefix lookup in ~/.codex/state_5.sqlite for desktop threads
     if CODEX_STATE_DB.exists() and re.fullmatch(r"[0-9a-fA-F-]{6,35}", thread_ref):
         try:
             conn = sqlite3.connect(f"file:{CODEX_STATE_DB}?mode=ro", uri=True)
@@ -424,129 +509,47 @@ def build_user_inputs(prompt_text: str, images: list[str] | None = None) -> list
 
 
 # ---------------------------------------------------------------------------
-# Official `codex app-server --listen stdio://` JSON-RPC 2.0 Backend
+# Unified App-Server JSON-RPC 2.0 Base + Transports (Daemon AF_UNIX WS & Stdio)
 # ---------------------------------------------------------------------------
 
-class AppServerClient:
-    """Minimal, resilient JSON-RPC 2.0 client over stdio for `codex app-server`."""
+class BaseAppServerClient:
+    """Shared JSON-RPC 2.0 protocol logic for both Daemon WebSocket and Stdio transports."""
 
-    def __init__(
-        self,
-        codex_bin: str,
-        cwd: Path,
-        extra_configs: list[str],
-        jsonl_log_path: Path,
-        stderr_log_path: Path,
-    ) -> None:
-        self.codex_bin = codex_bin
-        self.cwd = cwd
-        self.extra_configs = extra_configs
+    def __init__(self, jsonl_log_path: Path | None) -> None:
         self.jsonl_log_path = jsonl_log_path
-        self.stderr_log_path = stderr_log_path
-        self.proc: subprocess.Popen[str] | None = None
         self._next_id = 1
-        self._stderr_lines: list[str] = []
-        self._stderr_thread: threading.Thread | None = None
         self._log_fp: Any = None
         self.buffered_notifications: list[dict[str, Any]] = []
 
-    def __enter__(self) -> "AppServerClient":
-        ensure_dirs()
-        self._log_fp = self.jsonl_log_path.open("w", encoding="utf-8")
-        cmd = [
-            self.codex_bin,
-            "-c",
-            "suppress_unstable_features_warning=true",
-        ]
-        for cfg in self.extra_configs:
-            cmd += ["-c", cfg]
-        cmd += ["app-server", "--listen", "stdio://"]
+    def _open_log(self) -> None:
+        if self.jsonl_log_path is not None:
+            ensure_dirs()
+            self._log_fp = self.jsonl_log_path.open("w", encoding="utf-8")
 
-        self.proc = subprocess.Popen(
-            cmd,
-            cwd=str(self.cwd),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            env=make_env(),
-        )
-        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
-        self._stderr_thread.start()
-        return self
-
-    def _drain_stderr(self) -> None:
-        assert self.proc is not None and self.proc.stderr is not None
-        for line in self.proc.stderr:
-            self._stderr_lines.append(line.rstrip("\n"))
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self.proc is not None:
-            try:
-                if self.proc.stdin:
-                    self.proc.stdin.close()
-            except Exception:
-                pass
-            if self.proc.poll() is None:
-                self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=4)
-                except Exception:
-                    self.proc.kill()
-                    self.proc.wait(timeout=2)
-        if self._stderr_thread is not None:
-            self._stderr_thread.join(timeout=2)
-        if self._stderr_lines:
-            self.stderr_log_path.write_text("\n".join(self._stderr_lines) + "\n", encoding="utf-8")
+    def _close_log(self) -> None:
         if self._log_fp is not None:
             try:
                 self._log_fp.close()
             except Exception:
                 pass
+            self._log_fp = None
+
+    def _log_line(self, raw_text: str) -> None:
+        if self._log_fp is not None:
+            self._log_fp.write(raw_text if raw_text.endswith("\n") else raw_text + "\n")
+            self._log_fp.flush()
 
     @property
     def stderr_lines(self) -> list[str]:
-        return list(self._stderr_lines)
+        return []
 
     def _send(self, payload: dict[str, Any]) -> None:
-        assert self.proc is not None and self.proc.stdin is not None
-        self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        self.proc.stdin.flush()
+        raise NotImplementedError
 
     def _read_message(self, deadline: float | None = None) -> dict[str, Any]:
-        assert self.proc is not None and self.proc.stdout is not None
-        fd = self.proc.stdout.fileno()
-        while True:
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("Timed out waiting for codex app-server response")
-                rlist, _, _ = select.select([fd], [], [], min(remaining, 1.0))
-                if not rlist:
-                    if self.proc.poll() is not None:
-                        raise RuntimeError(
-                            f"codex app-server exited unexpectedly (code={self.proc.returncode})"
-                        )
-                    continue
-            line = self.proc.stdout.readline()
-            if not line:
-                rc = self.proc.poll()
-                tail = "\n".join(self._stderr_lines[-8:])
-                raise RuntimeError(f"codex app-server EOF (exit={rc}): {tail}")
-            if self._log_fp is not None:
-                self._log_fp.write(line)
-                self._log_fp.flush()
-            s = line.strip()
-            if not s or not s.startswith("{"):
-                continue
-            try:
-                return json.loads(s)
-            except Exception:
-                continue
+        raise NotImplementedError
 
     def _handle_server_request(self, msg: dict[str, Any]) -> None:
-        """Never deadlock if app-server sends an interactive request in headless mode."""
         req_id = msg.get("id")
         method = msg.get("method", "")
         progress(f"declining unexpected interactive request: {method}")
@@ -578,7 +581,6 @@ class AppServerClient:
                         f"JSON-RPC {method} error ({err.get('code')}): {err.get('message')}"
                     )
                 return msg.get("result") or {}
-            # Notification received while waiting for RPC result; buffer so turn loop sees it!
             self.buffered_notifications.append(msg)
 
     def notify(self, method: str, params: dict[str, Any]) -> None:
@@ -621,6 +623,11 @@ class AppServerClient:
             method = msg.get("method", "")
             params = msg.get("params") or {}
 
+            # On shared daemon, filter strictly to our target threadId!
+            ev_tid = params.get("threadId")
+            if ev_tid and ev_tid != thread_id:
+                return False
+
             if method == "turn/started":
                 t = params.get("turn") or {}
                 if not active_turn_id and t.get("id"):
@@ -650,6 +657,13 @@ class AppServerClient:
                     rev = item.get("review")
                     if rev:
                         review_texts.append(rev)
+                elif itype == "userMessage":
+                    # Show if someone steered the turn mid-flight!
+                    content = item.get("content") or []
+                    texts = [c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
+                    joined = " ".join(t.strip() for t in texts if t.strip())
+                    if joined and len(agent_messages) + len(commands) > 0:
+                        progress(f"steered mid-turn: {joined[:90]}")
                 elif itype == "commandExecution":
                     cmd_str = item.get("command", "")
                     ec = item.get("exitCode")
@@ -711,7 +725,6 @@ class AppServerClient:
                 terr = t.get("error")
                 if isinstance(terr, dict) and terr.get("message"):
                     fatal_errors.append(terr["message"])
-                # Also extract final messages from turn.items if present
                 for it in t.get("items") or []:
                     if not isinstance(it, dict):
                         continue
@@ -725,7 +738,6 @@ class AppServerClient:
 
             return False
 
-        # Drain any notifications buffered during RPC setup
         pending = list(self.buffered_notifications)
         self.buffered_notifications.clear()
         for msg in pending:
@@ -775,8 +787,283 @@ class AppServerClient:
         }
 
 
+class DaemonWebSocketClient(BaseAppServerClient):
+    """RFC 6455 WebSocket client over AF_UNIX to the shared local Codex app-server daemon."""
+
+    def __init__(self, socket_path: str, jsonl_log_path: Path | None = None) -> None:
+        super().__init__(jsonl_log_path)
+        self.socket_path = socket_path
+        self.sock: socket.socket | None = None
+        self._rx = bytearray()
+
+    def __enter__(self) -> "DaemonWebSocketClient":
+        self._open_log()
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(10.0)
+        s.connect(self.socket_path)
+
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            "GET / HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        s.sendall(req.encode("ascii"))
+
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                s.close()
+                raise RuntimeError("EOF during WebSocket handshake with Codex daemon")
+            buf += chunk
+        header, extra = buf.split(b"\r\n\r\n", 1)
+        status_line = header.splitlines()[0].decode("ascii", "replace")
+        if "101" not in status_line:
+            s.close()
+            raise RuntimeError(f"Codex daemon rejected WebSocket upgrade: {status_line}")
+
+        self._rx.extend(extra)
+        s.settimeout(None)
+        self.sock = s
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self.sock is not None:
+            try:
+                self._ws_send_frame(0x8, b"")  # graceful CLOSE
+            except Exception:
+                pass
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+            self.sock = None
+        self._close_log()
+
+    def _ws_send_frame(self, opcode: int, data: bytes) -> None:
+        assert self.sock is not None
+        mask = os.urandom(4)
+        hdr = bytearray([0x80 | (opcode & 0x0F)])
+        n = len(data)
+        if n < 126:
+            hdr.append(0x80 | n)
+        elif n < 65536:
+            hdr.append(0x80 | 126)
+            hdr.extend(struct.pack("!H", n))
+        else:
+            hdr.append(0x80 | 127)
+            hdr.extend(struct.pack("!Q", n))
+        hdr.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+        self.sock.sendall(bytes(hdr) + masked)
+
+    def _send(self, payload: dict[str, Any]) -> None:
+        text = json.dumps(payload, ensure_ascii=False)
+        self._ws_send_frame(0x1, text.encode("utf-8"))
+
+    def _read_exact(self, n: int, deadline: float | None) -> bytes:
+        assert self.sock is not None
+        while len(self._rx) < n:
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("Timed out waiting for Codex daemon WebSocket frame")
+                rlist, _, _ = select.select([self.sock], [], [], min(rem, 1.0))
+                if not rlist:
+                    continue
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise RuntimeError("Codex daemon WebSocket closed unexpectedly (EOF)")
+            self._rx.extend(chunk)
+        out = bytes(self._rx[:n])
+        del self._rx[:n]
+        return out
+
+    def _read_message(self, deadline: float | None = None) -> dict[str, Any]:
+        frag_buf = bytearray()
+        in_frag = False
+
+        while True:
+            b1, b2 = self._read_exact(2, deadline)
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2, deadline))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8, deadline))[0]
+            mask = self._read_exact(4, deadline) if masked else None
+            payload = self._read_exact(length, deadline)
+            if mask:
+                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+
+            if opcode == 0x9:  # PING -> reply with PONG immediately
+                try:
+                    self._ws_send_frame(0xA, payload)
+                except Exception:
+                    pass
+                continue
+            if opcode == 0xA:  # PONG
+                continue
+            if opcode == 0x8:  # CLOSE
+                raise RuntimeError("Codex daemon closed WebSocket connection")
+
+            if opcode == 0x1:  # TEXT
+                if fin:
+                    text = payload.decode("utf-8", "replace")
+                    self._log_line(text)
+                    s = text.strip()
+                    if s.startswith("{"):
+                        try:
+                            return json.loads(s)
+                        except Exception:
+                            continue
+                else:
+                    frag_buf = bytearray(payload)
+                    in_frag = True
+            elif opcode == 0x0 and in_frag:  # CONTINUATION
+                frag_buf.extend(payload)
+                if fin:
+                    in_frag = False
+                    text = frag_buf.decode("utf-8", "replace")
+                    frag_buf.clear()
+                    self._log_line(text)
+                    s = text.strip()
+                    if s.startswith("{"):
+                        try:
+                            return json.loads(s)
+                        except Exception:
+                            continue
+
+
+class StdioAppServerClient(BaseAppServerClient):
+    """Fallback standalone `codex app-server --listen stdio://` child process client."""
+
+    def __init__(
+        self,
+        codex_bin: str,
+        cwd: Path,
+        extra_configs: list[str],
+        jsonl_log_path: Path | None,
+        stderr_log_path: Path | None,
+    ) -> None:
+        super().__init__(jsonl_log_path)
+        self.codex_bin = codex_bin
+        self.cwd = cwd
+        self.extra_configs = extra_configs
+        self.stderr_log_path = stderr_log_path
+        self.proc: subprocess.Popen[str] | None = None
+        self._stderr_lines: list[str] = []
+        self._stderr_thread: threading.Thread | None = None
+
+    def __enter__(self) -> "StdioAppServerClient":
+        self._open_log()
+        cmd = [self.codex_bin, "-c", "suppress_unstable_features_warning=true"]
+        for cfg in self.extra_configs:
+            cmd += ["-c", cfg]
+        cmd += ["app-server", "--listen", "stdio://"]
+
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.cwd),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=make_env(),
+        )
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stderr_thread.start()
+        return self
+
+    def _drain_stderr(self) -> None:
+        assert self.proc is not None and self.proc.stderr is not None
+        for line in self.proc.stderr:
+            self._stderr_lines.append(line.rstrip("\n"))
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self.proc is not None:
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.close()
+            except Exception:
+                pass
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=4)
+                except Exception:
+                    self.proc.kill()
+                    self.proc.wait(timeout=2)
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=2)
+        if self._stderr_lines and self.stderr_log_path is not None:
+            self.stderr_log_path.write_text("\n".join(self._stderr_lines) + "\n", encoding="utf-8")
+        self._close_log()
+
+    @property
+    def stderr_lines(self) -> list[str]:
+        return list(self._stderr_lines)
+
+    def _send(self, payload: dict[str, Any]) -> None:
+        assert self.proc is not None and self.proc.stdin is not None
+        self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        self.proc.stdin.flush()
+
+    def _read_message(self, deadline: float | None = None) -> dict[str, Any]:
+        assert self.proc is not None and self.proc.stdout is not None
+        fd = self.proc.stdout.fileno()
+        while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for codex app-server response")
+                rlist, _, _ = select.select([fd], [], [], min(remaining, 1.0))
+                if not rlist:
+                    if self.proc.poll() is not None:
+                        raise RuntimeError(f"codex app-server exited unexpectedly (code={self.proc.returncode})")
+                    continue
+            line = self.proc.stdout.readline()
+            if not line:
+                rc = self.proc.poll()
+                tail = "\n".join(self._stderr_lines[-8:])
+                raise RuntimeError(f"codex app-server EOF (exit={rc}): {tail}")
+            self._log_line(line)
+            s = line.strip()
+            if not s or not s.startswith("{"):
+                continue
+            try:
+                return json.loads(s)
+            except Exception:
+                continue
+
+
+def open_app_server_client(
+    backend: str,
+    codex_bin: str,
+    cwd: Path,
+    extra_configs: list[str],
+    jsonl_log_path: Path | None,
+    stderr_log_path: Path | None,
+    notes: list[str],
+) -> tuple[BaseAppServerClient, str]:
+    if backend == "daemon":
+        sock_path, _ = ensure_daemon_socket(codex_bin, auto_start=True)
+        if sock_path:
+            return DaemonWebSocketClient(sock_path, jsonl_log_path), "daemon"
+        notes.append("Shared Codex daemon unavailable; fell back to standalone stdio app-server.")
+    return StdioAppServerClient(codex_bin, cwd, extra_configs, jsonl_log_path, stderr_log_path), "stdio"
+
+
 def run_app_server_action(
     action: str,
+    backend: str,
     codex_bin: str,
     codex_ver: str,
     cwd: Path,
@@ -802,10 +1089,11 @@ def run_app_server_action(
     stderr_log_path = jsonl_log_path.with_suffix(".stderr.log")
     approval_policy, approvals_reviewer = resolve_approval_settings(sandbox, no_approve_for_me)
 
-    # For `review`, pass reasoning effort via config override so review inherits it
     startup_configs = list(extra_configs)
     if action == "review" and effort:
         startup_configs.append(f'model_reasoning_effort="{effort}"')
+    config_dict = parse_config_overrides_to_dict(startup_configs)
+    config_dict.setdefault("suppress_unstable_features_warning", True)
 
     thread_id = source_thread_id
     thread_source = "vscode"
@@ -814,16 +1102,23 @@ def run_app_server_action(
     returncode = 0
     exc_errors: list[str] = []
     stderr_tail: list[str] = []
+    actual_backend = backend
 
     try:
-        with AppServerClient(codex_bin, cwd, startup_configs, jsonl_log_path, stderr_log_path) as client:
+        client_obj, actual_backend = open_app_server_client(
+            backend=backend,
+            codex_bin=codex_bin,
+            cwd=cwd,
+            extra_configs=startup_configs,
+            jsonl_log_path=jsonl_log_path,
+            stderr_log_path=stderr_log_path,
+            notes=notes,
+        )
+        with client_obj as client:
             client.initialize()
 
             if action == "start":
-                th_params: dict[str, Any] = {
-                    "cwd": str(cwd),
-                    "ephemeral": ephemeral,
-                }
+                th_params: dict[str, Any] = {"cwd": str(cwd), "ephemeral": ephemeral}
                 if model:
                     th_params["model"] = model
                 if sandbox:
@@ -832,11 +1127,16 @@ def run_app_server_action(
                     th_params["approvalPolicy"] = approval_policy
                 if approvals_reviewer:
                     th_params["approvalsReviewer"] = approvals_reviewer
+                if config_dict:
+                    th_params["config"] = config_dict
                 res = client.request("thread/start", th_params, timeout=30.0)
                 th = res.get("thread") or {}
                 thread_id = th.get("id")
                 thread_source = str(th.get("source") or "vscode")
-                progress(f"started thread {thread_id} (source={thread_source}, model={model or 'config'}, effort={effort or 'config'})")
+                progress(
+                    f"started thread {thread_id} "
+                    f"(backend={actual_backend}, source={thread_source}, model={model or 'config'}, effort={effort or 'config'})"
+                )
 
             elif action == "resume":
                 assert source_thread_id is not None
@@ -849,19 +1149,17 @@ def run_app_server_action(
                     th_params["approvalPolicy"] = approval_policy
                 if approvals_reviewer:
                     th_params["approvalsReviewer"] = approvals_reviewer
+                if config_dict:
+                    th_params["config"] = config_dict
                 res = client.request("thread/resume", th_params, timeout=30.0)
                 th = res.get("thread") or {}
                 thread_id = th.get("id") or source_thread_id
                 thread_source = str(th.get("source") or "vscode")
-                progress(f"resumed thread {thread_id} (source={thread_source})")
+                progress(f"resumed thread {thread_id} (backend={actual_backend}, source={thread_source})")
 
             elif action == "fork":
                 assert source_thread_id is not None
-                th_params = {
-                    "threadId": source_thread_id,
-                    "cwd": str(cwd),
-                    "ephemeral": ephemeral,
-                }
+                th_params = {"threadId": source_thread_id, "cwd": str(cwd), "ephemeral": ephemeral}
                 if model:
                     th_params["model"] = model
                 if sandbox:
@@ -870,11 +1168,13 @@ def run_app_server_action(
                     th_params["approvalPolicy"] = approval_policy
                 if approvals_reviewer:
                     th_params["approvalsReviewer"] = approvals_reviewer
+                if config_dict:
+                    th_params["config"] = config_dict
                 res = client.request("thread/fork", th_params, timeout=30.0)
                 th = res.get("thread") or {}
                 thread_id = th.get("id")
                 thread_source = str(th.get("source") or "vscode")
-                progress(f"forked thread {source_thread_id[:8]} -> {thread_id} (source={thread_source})")
+                progress(f"forked thread {source_thread_id[:8]} -> {thread_id} (backend={actual_backend})")
 
             elif action == "review":
                 th_params = {
@@ -885,15 +1185,17 @@ def run_app_server_action(
                 }
                 if model:
                     th_params["model"] = model
+                if config_dict:
+                    th_params["config"] = config_dict
                 res = client.request("thread/start", th_params, timeout=30.0)
                 th = res.get("thread") or {}
                 thread_id = th.get("id")
                 thread_source = str(th.get("source") or "vscode")
-                progress(f"started review thread {thread_id} (source={thread_source}, model={model or 'config'})")
+                progress(f"started review thread {thread_id} (backend={actual_backend}, model={model or 'config'})")
 
             assert thread_id is not None
 
-            # Set clean sidebar title in ChatGPT Desktop via official thread/name/set
+            # Set clean sidebar title for codex agents / ChatGPT Desktop / iOS
             if not ephemeral and thread_name and (action in ("start", "fork", "review") or title):
                 try:
                     client.request(
@@ -909,11 +1211,7 @@ def run_app_server_action(
                 assert review_target is not None
                 rev_res = client.request(
                     "review/start",
-                    {
-                        "threadId": thread_id,
-                        "delivery": "inline",
-                        "target": review_target,
-                    },
+                    {"threadId": thread_id, "delivery": "inline", "target": review_target},
                     timeout=30.0,
                 )
                 turn_id = (rev_res.get("turn") or {}).get("id")
@@ -937,7 +1235,15 @@ def run_app_server_action(
                 t_res = client.request("turn/start", turn_params, timeout=30.0)
                 turn_id = (t_res.get("turn") or {}).get("id")
 
-            turn_result = client.wait_for_turn(thread_id=thread_id, turn_id=turn_id, timeout=timeout)
+            if not ephemeral:
+                update_active_turn_marker(thread_id, turn_id, cwd, label, thread_name)
+
+            try:
+                turn_result = client.wait_for_turn(thread_id=thread_id, turn_id=turn_id, timeout=timeout)
+            finally:
+                if not ephemeral:
+                    update_active_turn_marker(thread_id, None, cwd, label, thread_name)
+
             stderr_tail = client.stderr_lines[-12:]
             progress(f"turn finished: status={turn_result.get('turn_status')} ({round(time.monotonic() - t0, 1)}s)")
 
@@ -956,14 +1262,17 @@ def run_app_server_action(
     fatal_errors = list(turn_result.get("fatal_errors") or []) + exc_errors
     warnings = list(turn_result.get("warnings") or [])
     turn_status = turn_result.get("turn_status", "failed" if returncode != 0 else "completed")
-    succeeded = (returncode == 0) and (turn_status == "completed") and (not fatal_errors)
+    succeeded = (returncode == 0) and (turn_status in ("completed", "interrupted")) and (not fatal_errors)
+    if turn_status == "interrupted":
+        notes.append("Turn was interrupted before normal completion.")
     if not succeeded and returncode == 0:
         returncode = 1
 
     result = {
         "ok": succeeded,
-        "backend": "app-server",
+        "backend": actual_backend,
         "action": action,
+        "turn_status": turn_status,
         "exit_code": returncode,
         "duration_sec": duration,
         "thread_id": thread_id,
@@ -993,7 +1302,7 @@ def run_app_server_action(
 
 
 # ---------------------------------------------------------------------------
-# Fallback `codex exec` CLI Backend (used for `--worktree` or `--backend exec`)
+# Fallback `codex exec` CLI Backend (for `--worktree` or `--backend exec`)
 # ---------------------------------------------------------------------------
 
 def parse_exec_jsonl_events(raw_lines: list[str]) -> dict[str, Any]:
@@ -1112,7 +1421,6 @@ def run_exec_invocation(
         )
 
     duration = round(time.monotonic() - t0, 2)
-
     ensure_dirs()
     jsonl_log_path.write_text(stdout_text, encoding="utf-8")
     if stderr_text.strip():
@@ -1221,6 +1529,8 @@ def print_result(result: dict[str, Any], as_json: bool) -> None:
         return
 
     status = "OK" if result["ok"] else f"FAILED (exit={result['exit_code']})"
+    if result.get("turn_status") == "interrupted":
+        status = "INTERRUPTED"
     print(f"=== CODEX BRIDGE [{result['action'].upper()}] : {status} ===")
     print(f"thread_id     : {result.get('thread_id') or '(unknown)'}")
     print(f"cwd           : {result.get('cwd')}")
@@ -1328,7 +1638,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             raise RuntimeError(f"Working directory does not exist: {cwd}")
 
     backend = args.backend
-    if args.worktree and backend == "app-server":
+    if args.worktree and backend != "exec":
         backend = "exec"
         notes.append("Switched to 'exec' backend because --worktree is a CLI-only option.")
 
@@ -1341,12 +1651,12 @@ def cmd_start(args: argparse.Namespace) -> int:
     if args.search:
         extra_configs.append('web_search="live"')
 
-    if backend == "app-server":
+    if backend in ("daemon", "stdio"):
         if args.dry_run:
             print(
                 json.dumps(
                     {
-                        "backend": "app-server",
+                        "backend": backend,
                         "action": "start",
                         "cwd": str(cwd),
                         "model": model,
@@ -1367,6 +1677,7 @@ def cmd_start(args: argparse.Namespace) -> int:
 
         rc, result = run_app_server_action(
             action="start",
+            backend=backend,
             codex_bin=codex_bin,
             codex_ver=codex_ver,
             cwd=cwd,
@@ -1493,8 +1804,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
     )
 
     backend = args.backend
-    if args.last and backend == "app-server":
-        # Resolve latest desktop/tracked thread_id if --last used with app-server
+    if args.last and backend in ("daemon", "stdio"):
         if CODEX_STATE_DB.exists():
             try:
                 conn = sqlite3.connect(f"file:{CODEX_STATE_DB}?mode=ro", uri=True)
@@ -1520,13 +1830,13 @@ def cmd_resume(args: argparse.Namespace) -> int:
     if args.search:
         extra_configs.append('web_search="live"')
 
-    if backend == "app-server":
+    if backend in ("daemon", "stdio"):
         assert thread_id is not None
         if args.dry_run:
             print(
                 json.dumps(
                     {
-                        "backend": "app-server",
+                        "backend": backend,
                         "action": "resume",
                         "thread_id": thread_id,
                         "cwd": str(cwd),
@@ -1544,6 +1854,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
         rc, result = run_app_server_action(
             action="resume",
+            backend=backend,
             codex_bin=codex_bin,
             codex_ver=codex_ver,
             cwd=cwd,
@@ -1575,7 +1886,6 @@ def cmd_resume(args: argparse.Namespace) -> int:
         print_result(result, as_json=args.json_output)
         return rc
 
-    # Fallback: exec backend
     cmd: list[str] = [
         codex_bin,
         "exec",
@@ -1643,13 +1953,16 @@ def cmd_resume(args: argparse.Namespace) -> int:
 def cmd_fork(args: argparse.Namespace) -> int:
     codex_bin, codex_ver = find_codex_bin()
     state = load_state()
-    cwd = Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd().resolve()
+    cwd = Path(args.cwd).expanduser().resolve() if args.cwd else None
     source_tid = resolve_thread_id(state, args.thread, cwd)
+    src_scratch = bool(state.get("threads", {}).get(source_tid, {}).get("is_scratch"))
 
-    if not args.cwd:
+    if cwd is None:
         tracked = state.get("threads", {}).get(source_tid)
         if tracked and tracked.get("cwd") and Path(tracked["cwd"]).is_dir():
             cwd = Path(tracked["cwd"]).resolve()
+        else:
+            cwd = Path.cwd().resolve()
 
     prompt_text = read_prompt(args.prompt, args.prompt_file)
     assert prompt_text is not None
@@ -1662,7 +1975,7 @@ def cmd_fork(args: argparse.Namespace) -> int:
     )
 
     backend = args.backend
-    if args.worktree and backend == "app-server":
+    if args.worktree and backend != "exec":
         backend = "exec"
         notes.append("Switched to 'exec' backend because --worktree is a CLI-only option.")
 
@@ -1675,12 +1988,12 @@ def cmd_fork(args: argparse.Namespace) -> int:
     if args.search:
         extra_configs.append('web_search="live"')
 
-    if backend == "app-server":
+    if backend in ("daemon", "stdio"):
         if args.dry_run:
             print(
                 json.dumps(
                     {
-                        "backend": "app-server",
+                        "backend": backend,
                         "action": "fork",
                         "source_thread": source_tid,
                         "cwd": str(cwd),
@@ -1697,6 +2010,7 @@ def cmd_fork(args: argparse.Namespace) -> int:
 
         rc, result = run_app_server_action(
             action="fork",
+            backend=backend,
             codex_bin=codex_bin,
             codex_ver=codex_ver,
             cwd=cwd,
@@ -1718,7 +2032,6 @@ def cmd_fork(args: argparse.Namespace) -> int:
             last_msg_path=last_msg_path,
             jsonl_log_path=jsonl_log_path,
         )
-        src_scratch = bool(state.get("threads", {}).get(source_tid, {}).get("is_scratch"))
         record_thread_state(result, prompt_text.strip().replace("\n", " "), ephemeral=args.ephemeral, is_scratch=src_scratch)
         print_result(result, as_json=args.json_output)
         return rc
@@ -1773,7 +2086,6 @@ def cmd_fork(args: argparse.Namespace) -> int:
             "notes": notes,
         },
     )
-    src_scratch = bool(state.get("threads", {}).get(source_tid, {}).get("is_scratch"))
     record_thread_state(result, prompt_text.strip().replace("\n", " "), ephemeral=args.ephemeral, is_scratch=src_scratch)
     print_result(result, as_json=args.json_output)
     return rc
@@ -1786,7 +2098,6 @@ def cmd_review(args: argparse.Namespace) -> int:
         raise RuntimeError(f"Working directory does not exist: {cwd}")
 
     prompt_text = read_prompt(args.prompt, args.prompt_file, allow_empty=True)
-
     model, effort, notes = resolve_model_and_effort(
         tier=args.tier or "hard",
         model_override=args.model,
@@ -1803,7 +2114,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     if args.search:
         extra_configs.append('web_search="live"')
 
-    if args.backend == "app-server":
+    if args.backend in ("daemon", "stdio"):
         if args.base:
             target: dict[str, Any] = {"type": "baseBranch", "branch": args.base}
         elif args.commit:
@@ -1819,13 +2130,13 @@ def cmd_review(args: argparse.Namespace) -> int:
             print(
                 json.dumps(
                     {
-                        "backend": "app-server",
+                        "backend": args.backend,
                         "action": "review",
                         "cwd": str(cwd),
                         "model": model,
                         "effort": effort,
                         "target": target,
-                        "title": args.title or args.label or "Code Review",
+                        "title": args.title or args.label or f"Code Review ({cwd.name})",
                     },
                     indent=2,
                     ensure_ascii=False,
@@ -1835,6 +2146,7 @@ def cmd_review(args: argparse.Namespace) -> int:
 
         rc, result = run_app_server_action(
             action="review",
+            backend=args.backend,
             codex_bin=codex_bin,
             codex_ver=codex_ver,
             cwd=cwd,
@@ -1919,23 +2231,167 @@ def cmd_review(args: argparse.Namespace) -> int:
     return rc
 
 
+def resolve_active_turn_id(client: BaseAppServerClient, thread_id: str, state: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
+    """Query daemon for authoritative in-progress turn ID, falling back to state.json."""
+    try:
+        res = client.request("thread/read", {"threadId": thread_id, "includeTurns": True}, timeout=15.0)
+        th = res.get("thread") or {}
+        turns = th.get("turns") or []
+        for t in reversed(turns):
+            if isinstance(t, dict) and t.get("status") == "inProgress" and t.get("id"):
+                return t["id"], th
+        if turns and isinstance(turns[-1], dict):
+            return None, th
+    except Exception:
+        th = {}
+    fallback = state.get("threads", {}).get(thread_id, {}).get("active_turn_id")
+    return fallback, th
+
+
+def cmd_steer(args: argparse.Namespace) -> int:
+    codex_bin, _ = find_codex_bin()
+    state = load_state()
+    cwd = Path(args.cwd).expanduser().resolve() if args.cwd else None
+    thread_id = resolve_thread_id(state, args.thread, cwd)
+    msg_text = read_prompt(args.message, args.message_file)
+    assert msg_text is not None
+
+    sock_path, _ = ensure_daemon_socket(codex_bin, auto_start=False)
+    if not sock_path:
+        raise RuntimeError("Shared Codex daemon is not running; `steer` requires a live daemon-backed thread.")
+
+    with DaemonWebSocketClient(sock_path) as client:
+        client.initialize()
+        turn_id, th = resolve_active_turn_id(client, thread_id, state)
+        if not turn_id:
+            status = (th.get("status") or {}).get("type", "unknown")
+            raise RuntimeError(
+                f"Thread {thread_id} has no in-progress turn to steer (status={status}). "
+                "Use `resume` to send a follow-up turn instead."
+            )
+        res = client.request(
+            "turn/steer",
+            {
+                "threadId": thread_id,
+                "expectedTurnId": turn_id,
+                "input": build_user_inputs(msg_text, args.image),
+            },
+            timeout=15.0,
+        )
+    if args.json_output:
+        print(json.dumps({"ok": True, "thread_id": thread_id, "turn_id": turn_id, "result": res}, indent=2, ensure_ascii=False))
+    else:
+        print(f"Steered active turn {turn_id} on thread {thread_id}.")
+    return 0
+
+
+def cmd_interrupt(args: argparse.Namespace) -> int:
+    codex_bin, _ = find_codex_bin()
+    state = load_state()
+    cwd = Path(args.cwd).expanduser().resolve() if args.cwd else None
+    thread_id = resolve_thread_id(state, args.thread, cwd)
+
+    sock_path, _ = ensure_daemon_socket(codex_bin, auto_start=False)
+    if not sock_path:
+        raise RuntimeError("Shared Codex daemon is not running; `interrupt` requires a live daemon-backed thread.")
+
+    with DaemonWebSocketClient(sock_path) as client:
+        client.initialize()
+        turn_id, th = resolve_active_turn_id(client, thread_id, state)
+        if not turn_id:
+            status = (th.get("status") or {}).get("type", "unknown")
+            raise RuntimeError(f"Thread {thread_id} has no active turn to interrupt (status={status}).")
+        res = client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=15.0)
+    if args.json_output:
+        print(json.dumps({"ok": True, "thread_id": thread_id, "turn_id": turn_id, "result": res}, indent=2, ensure_ascii=False))
+    else:
+        print(f"Interrupted active turn {turn_id} on thread {thread_id}.")
+    return 0
+
+
+def cmd_active(args: argparse.Namespace) -> int:
+    codex_bin, _ = find_codex_bin()
+    sock_path, _ = ensure_daemon_socket(codex_bin, auto_start=False)
+    if not sock_path:
+        print("Shared Codex daemon is not running.")
+        return 0
+
+    items: list[dict[str, Any]] = []
+    with DaemonWebSocketClient(sock_path) as client:
+        client.initialize()
+        loaded = client.request("thread/loaded/list", {}, timeout=15.0).get("data") or []
+        for tid in loaded:
+            try:
+                th = client.request("thread/read", {"threadId": tid, "includeTurns": True}, timeout=10.0).get("thread") or {}
+                turns = th.get("turns") or []
+                active_turn = next((t.get("id") for t in reversed(turns) if isinstance(t, dict) and t.get("status") == "inProgress"), None)
+                items.append(
+                    {
+                        "thread_id": tid,
+                        "name": th.get("name") or th.get("preview") or "(untitled)",
+                        "status": (th.get("status") or {}).get("type"),
+                        "active_turn_id": active_turn,
+                        "cwd": th.get("cwd"),
+                        "turns": len(turns),
+                    }
+                )
+            except Exception as exc:
+                items.append({"thread_id": tid, "error": str(exc)})
+
+    if args.json_output:
+        print(json.dumps(items, indent=2, ensure_ascii=False))
+        return 0
+    if not items:
+        print("No loaded threads currently active on the shared Codex daemon.")
+        return 0
+    print(f"=== Loaded Threads on Shared Codex Daemon ({len(items)}) ===")
+    for it in items:
+        if "error" in it:
+            print(f"- {it['thread_id']} | error: {it['error']}")
+            continue
+        name = str(it["name"]).replace("\n", " ")[:60]
+        turn_tag = f" | active_turn={it['active_turn_id'][:8]}" if it.get("active_turn_id") else ""
+        print(f"- {it['thread_id']} | status={it['status']}{turn_tag} | {name}")
+        print(f"    cwd: {it.get('cwd')}")
+    return 0
+
+
+def cmd_open(args: argparse.Namespace) -> int:
+    state = load_state()
+    cwd = Path(args.cwd).expanduser().resolve() if args.cwd else None
+    thread_id = resolve_thread_id(state, args.thread, cwd)
+    url = f"codex://threads/{thread_id}"
+    if sys.platform == "darwin":
+        subprocess.run(["open", url], check=True)
+        print(f"Opened {url} in Desktop app.")
+    else:
+        print(url)
+    return 0
+
+
 def cmd_rename(args: argparse.Namespace) -> int:
     codex_bin, _ = find_codex_bin()
     state = load_state()
-    cwd = Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd().resolve()
+    cwd = Path(args.cwd).expanduser().resolve() if args.cwd else None
     thread_id = resolve_thread_id(state, args.thread, cwd)
-    ensure_dirs()
-    ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_path = RUNS_DIR / f"{ts}_rename_{thread_id[:8]}.jsonl"
-    stderr_path = log_path.with_suffix(".stderr.log")
-    with AppServerClient(codex_bin, cwd, [], log_path, stderr_path) as client:
+    notes: list[str] = []
+    client_obj, actual_backend = open_app_server_client(
+        backend="daemon",
+        codex_bin=codex_bin,
+        cwd=cwd or Path.cwd(),
+        extra_configs=[],
+        jsonl_log_path=None,
+        stderr_log_path=None,
+        notes=notes,
+    )
+    with client_obj as client:
         client.initialize()
         client.request("thread/name/set", {"threadId": thread_id, "name": args.title}, timeout=15.0)
     if thread_id in state.get("threads", {}):
         state["threads"][thread_id]["title"] = args.title
         state["threads"][thread_id]["updated_at"] = now_iso()
         save_state(state)
-    print(f"Renamed thread {thread_id} -> {args.title}")
+    print(f"Renamed thread {thread_id} -> {args.title} (via {actual_backend})")
     return 0
 
 
@@ -1998,9 +2454,11 @@ def cmd_threads(args: argparse.Namespace) -> int:
     for it in items:
         lbl = f" ({it['label']})" if it.get("label") else ""
         src = it.get("thread_source") or "?"
+        bk = it.get("backend") or "?"
+        active_tag = " [RUNNING]" if it.get("active_turn_id") else ""
         print(
-            f"- {it['thread_id']}{lbl} | {it.get('updated_at')} | "
-            f"{it.get('model')}/{it.get('effort')} | src={src} | turns={it.get('turn_count', 1)}"
+            f"- {it['thread_id']}{lbl}{active_tag} | {it.get('updated_at')} | "
+            f"{it.get('model')}/{it.get('effort')} | {bk}/{src} | turns={it.get('turn_count', 1)}"
         )
         print(f"    cwd   : {it.get('cwd')}")
         print(f"    prompt: {it.get('last_prompt_preview')}")
@@ -2012,19 +2470,25 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     tiers, default_effort, scratch_root = load_user_config()
     scratch_ok = check_scratch_root_accessible(scratch_root)
     login_proc = subprocess.run([codex_bin, "login", "status"], capture_output=True, text=True, timeout=5)
-    daemon_proc = subprocess.run(
-        [codex_bin, "app-server", "daemon", "version"],
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
+    daemon_info = query_daemon_info(codex_bin)
+    daemon_ws_ok = False
+    if daemon_info and daemon_info.get("socketPath") and os.path.exists(daemon_info["socketPath"]):
+        try:
+            with DaemonWebSocketClient(daemon_info["socketPath"]) as c:
+                c.initialize()
+                daemon_ws_ok = True
+        except Exception:
+            daemon_ws_ok = False
+
     info = {
         "bridge_version": BRIDGE_VERSION,
-        "default_backend": "app-server (native source=vscode, ChatGPT Desktop visible)",
+        "default_backend": "daemon (shared local app-server -> live in `codex agents` + `steer`/`interrupt` + `source=vscode`)",
         "selected_codex_bin": codex_bin,
         "selected_codex_version": codex_ver,
         "login_status": (login_proc.stdout or login_proc.stderr).strip(),
-        "daemon_status": (daemon_proc.stdout or daemon_proc.stderr).strip(),
+        "daemon_running": bool(daemon_info and daemon_info.get("status") == "running"),
+        "daemon_socket": daemon_info.get("socketPath") if daemon_info else None,
+        "daemon_ws_handshake_ok": daemon_ws_ok,
         "bridge_home": str(BRIDGE_HOME),
         "desktop_scratch_root": str(scratch_root),
         "desktop_scratch_accessible": scratch_ok,
@@ -2038,31 +2502,31 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(json.dumps(info, indent=2, ensure_ascii=False))
     else:
         for k, v in info.items():
-            print(f"{k:24}: {v}")
+            print(f"{k:28}: {v}")
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="codex_bridge.py",
-        description="Bridge for Gemini (Antigravity) to orchestrate GPT via Codex app-server / CLI.",
+        description="Bridge for Gemini (Antigravity) to orchestrate GPT via shared Codex app-server daemon.",
     )
     sub = p.add_subparsers(dest="command", required=True)
 
     def add_common_exec_flags(sp: argparse.ArgumentParser, default_tier: str | None) -> None:
-        sp.add_argument("--cwd", default=None, help="Target working directory (default: current directory)")
-        sp.add_argument("--backend", choices=VALID_BACKENDS, default="app-server", help="Protocol backend (default: app-server for Desktop visibility)")
+        sp.add_argument("--cwd", default=None, help="Target working directory (omit on `start` for projectless ~/Documents/Codex scratch dir)")
+        sp.add_argument("--backend", choices=VALID_BACKENDS, default="daemon", help="Backend: daemon (shared, default), stdio (isolated app-server), or exec")
         sp.add_argument("--tier", choices=sorted(TIER_MODELS.keys()), default=default_tier, help="Difficulty tier -> model preset")
         sp.add_argument("--model", "-m", default=None, help="Explicit Codex model slug override")
         sp.add_argument("--effort", choices=VALID_EFFORTS, default=None, help="Reasoning effort (default: max on start/review; inherited on resume/fork)")
         sp.add_argument("--prompt", default=None, help="Prompt text, or '-' to read from stdin")
         sp.add_argument("--prompt-file", default=None, help="Read prompt from UTF-8 text file")
         sp.add_argument("--label", default=None, help="Short slug label for bridge tracking")
-        sp.add_argument("--title", default=None, help="Human-readable sidebar title for ChatGPT Desktop (via thread/name/set)")
-        sp.add_argument("--search", action="store_true", help="Enable live web search (-c web_search=\"live\")")
+        sp.add_argument("--title", default=None, help="Human-readable sidebar title (via thread/name/set)")
+        sp.add_argument("--search", action="store_true", help="Enable live web search (web_search=\"live\")")
         sp.add_argument("--ephemeral", action="store_true", help="Do not persist session files to disk")
         sp.add_argument("--skip-git-repo-check", action="store_true", help="Force --skip-git-repo-check (exec backend)")
-        sp.add_argument("-c", "--config", action="append", default=[], help="Extra codex -c key=value overrides")
+        sp.add_argument("-c", "--config", action="append", default=[], help="Extra codex key=value config overrides")
         sp.add_argument("--timeout", type=int, default=None, help="Optional timeout in seconds")
         sp.add_argument("--json-output", action="store_true", help="Print structured JSON instead of text summary")
         sp.add_argument("--dry-run", action="store_true", help="Print resolved invocation without executing")
@@ -2070,7 +2534,7 @@ def build_parser() -> argparse.ArgumentParser:
     # start
     sp_start = sub.add_parser("start", help="Start a new Codex thread")
     add_common_exec_flags(sp_start, default_tier="standard")
-    sp_start.add_argument("--scratch", action="store_true", help="Force projectless scratch dir under ~/Documents/Codex/YYYY-MM-DD/<slug> (default when --cwd is omitted)")
+    sp_start.add_argument("--scratch", action="store_true", help="Force projectless scratch dir under ~/Documents/Codex/YYYY-MM-DD/<slug>")
     sp_start.add_argument("--sandbox", "-s", choices=VALID_SANDBOXES, default="workspace-write", help="Sandbox mode (default: workspace-write)")
     sp_start.add_argument("--no-approve-for-me", action="store_true", help="Disable auto_review approval routing in workspace-write mode")
     sp_start.add_argument("--worktree", action="store_true", help="Run in a managed Git worktree (uses exec backend)")
@@ -2081,7 +2545,7 @@ def build_parser() -> argparse.ArgumentParser:
     # resume
     sp_res = sub.add_parser("resume", help="Continue an existing Codex thread")
     add_common_exec_flags(sp_res, default_tier=None)
-    sp_res.add_argument("--thread", "-t", default=None, help="Thread UUID, prefix, or bridge label (default: latest for cwd)")
+    sp_res.add_argument("--thread", "-t", default=None, help="Thread UUID, prefix, or bridge label (default: latest for cwd/scratch)")
     sp_res.add_argument("--last", action="store_true", help="Resume the most recent thread")
     sp_res.add_argument("--all", action="store_true", help="Disable cwd filtering (exec backend)")
     sp_res.add_argument("--sandbox", "-s", choices=VALID_SANDBOXES, default=None, help="Optional sandbox override on resume")
@@ -2107,11 +2571,39 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rev.add_argument("--commit", default=None, help="Review a specific commit SHA")
     sp_rev.set_defaults(func=cmd_review)
 
+    # steer
+    sp_st = sub.add_parser("steer", help="Inject mid-turn guidance into an actively running daemon thread (`turn/steer`)")
+    sp_st.add_argument("--thread", "-t", default=None, help="Thread UUID, prefix, or label (default: currently running thread)")
+    sp_st.add_argument("--cwd", default=None, help="Optional workspace directory for lookup")
+    sp_st.add_argument("--message", "-m", default=None, help="Steering text (or '-' for stdin)")
+    sp_st.add_argument("--message-file", default=None, help="Read steering text from UTF-8 file")
+    sp_st.add_argument("-i", "--image", action="append", default=[], help="Attach local image file(s)")
+    sp_st.add_argument("--json-output", action="store_true", help="Output JSON")
+    sp_st.set_defaults(func=cmd_steer)
+
+    # interrupt
+    sp_int = sub.add_parser("interrupt", help="Stop an actively running turn immediately (`turn/interrupt`)")
+    sp_int.add_argument("--thread", "-t", default=None, help="Thread UUID, prefix, or label (default: currently running thread)")
+    sp_int.add_argument("--cwd", default=None, help="Optional workspace directory for lookup")
+    sp_int.add_argument("--json-output", action="store_true", help="Output JSON")
+    sp_int.set_defaults(func=cmd_interrupt)
+
+    # active
+    sp_act = sub.add_parser("active", help="List threads currently loaded / running on the shared Codex daemon")
+    sp_act.add_argument("--json-output", action="store_true", help="Output JSON")
+    sp_act.set_defaults(func=cmd_active)
+
+    # open
+    sp_open = sub.add_parser("open", help="Open a thread directly in ChatGPT Desktop via codex://threads/<id>")
+    sp_open.add_argument("--thread", "-t", default=None, help="Thread UUID, prefix, or label (default: latest)")
+    sp_open.add_argument("--cwd", default=None, help="Optional workspace directory for lookup")
+    sp_open.set_defaults(func=cmd_open)
+
     # rename
-    sp_ren = sub.add_parser("rename", help="Set/update the ChatGPT Desktop sidebar title of a Codex thread")
-    sp_ren.add_argument("--thread", "-t", default=None, help="Thread UUID, prefix, or bridge label (default: latest for cwd)")
+    sp_ren = sub.add_parser("rename", help="Set/update the sidebar title of a Codex thread")
+    sp_ren.add_argument("--thread", "-t", default=None, help="Thread UUID, prefix, or bridge label")
     sp_ren.add_argument("--cwd", default=None, help="Workspace directory if resolving latest thread")
-    sp_ren.add_argument("--title", required=True, help="New human-readable title shown in ChatGPT Desktop")
+    sp_ren.add_argument("--title", required=True, help="New human-readable title")
     sp_ren.set_defaults(func=cmd_rename)
 
     # threads
@@ -2124,7 +2616,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_th.set_defaults(func=cmd_threads)
 
     # doctor
-    sp_doc = sub.add_parser("doctor", help="Check Codex binary, auth, daemon, and bridge state")
+    sp_doc = sub.add_parser("doctor", help="Check Codex binary, auth, shared daemon WS handshake, and bridge state")
     sp_doc.add_argument("--json-output", action="store_true", help="Output JSON")
     sp_doc.set_defaults(func=cmd_doctor)
 
